@@ -5,8 +5,8 @@
   <key>CFBundleDisplayName</key><string>Timelapse</string>
   <key>CFBundleExecutable</key><string>Timelapse</string>
   <key>CFBundleIdentifier</key><string>com.crimsonsithria.timelapse</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>Timelapse.icns</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -37,7 +37,7 @@ inline float dot(V a, V b) {
 }
 
 struct Beam {
-    V eye{0, 2.5f, 4.55f}, forward{}, right{}, up{};
+    V eye{0, 2.5f, 2.85f}, forward{}, right{}, up{};
     float yaw = 0, pitch = .082f, edge = 0, core = 0;
     bool lit = false, focused = false;
     void orient();

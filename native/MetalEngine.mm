@@ -1,3 +1,4 @@
+#include "Radiance.hpp"
 #include "MetalEngine.hpp"
 #include <stdexcept>
 #include <cstdio>
@@ -43,10 +44,8 @@ Tex MetalEngine::offscreen(int w, int h) {
     return [dev newTextureWithDescriptor:desc];
 }
 
-MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources, unsigned particles)
-    : dev(device), n(particles) {
+MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device) {
     require(dev && dev.supportsRaytracing, @"Metal ray tracing is required.");
-    require(n >= 8192 && n <= LIMIT_DROPS, @"Water particle count must be between 8192 and 10000000");
     queue = [dev newCommandQueue];
     NSError *error = nil;
     NSMutableString *source = [NSMutableString string];
@@ -99,10 +98,28 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources, unsigned par
     };
     tone = pipeline(@"fullscreen", @"finish", false);
     spray = pipeline(@"waterPoint", @"spray", true);
-    NSURL *url = [NSURL fileURLWithPath:[resources stringByAppendingPathComponent:@"sky.jpg"]];
+    {
+        RadianceMap panorama(
+            [resources stringByAppendingPathComponent:@"cape_hill_4k.hdr"].fileSystemRepresentation);
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                       width:panorama.w
+                                                                      height:panorama.h
+                                                                   mipmapped:YES];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        env = [dev newTextureWithDescriptor:desc];
+        require(env != nil, @"Cannot allocate HDR environment");
+        [env replaceRegion:MTLRegionMake2D(0, 0, panorama.w, panorama.h)
+               mipmapLevel:0
+                 withBytes:panorama.pixels.data()
+               bytesPerRow:panorama.w * sizeof(RadianceMap::Texel)];
+        Cmd cmd = [queue commandBuffer];
+        auto copy = [cmd blitCommandEncoder];
+        [copy generateMipmapsForTexture:env];
+        [copy endEncoding];
+        waitFor(cmd);
+    }
     MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
-    env = [loader newTextureWithContentsOfURL:url options:@{MTKTextureLoaderOptionSRGB : @YES} error:&error];
-    require(env != nil, @"Cannot load sky", error);
     unsigned slot = 0;
     for (NSString *material in @[ @"weathered_brown_planks", @"rusty_iron_02" ]) {
         for (NSString *channel in @[ @"Diffuse", @"nor_gl", @"Rough" ]) {
@@ -130,15 +147,6 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources, unsigned par
     velocity = volume(MTLPixelFormatRGBA16Float);
     flow = volume(MTLPixelFormatRGBA16Float);
     div = volume(MTLPixelFormatR16Float);
-}
-void MetalEngine::setCount(unsigned particles) {
-    require(particles >= 8192 && particles <= LIMIT_DROPS, @"Invalid particle count");
-    Buf replacement = [dev newBufferWithLength:particles * 2 * sizeof(F)
-                                       options:MTLResourceStorageModePrivate];
-    require(replacement != nil, @"Particle allocation failed");
-    drops = replacement;
-    n = particles;
-    reset();
 }
 void MetalEngine::dispatch(Cmd cmd, Pipeline kernel, MTLSize size, std::initializer_list<Buf> buffers,
                            std::initializer_list<Tex> textures, int frameSlot) {
@@ -252,8 +260,11 @@ void MetalEngine::draw(Cmd cmd, Tex target) {
     [r drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:n / frame.count.z];
     [r endEncoding];
 }
-double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable) {
+double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable,
+                           unsigned sampleIndex) {
     require(target != nil, @"No drawable target");
+    if (needsSeed || !hdr || hdr.width != target.width || hdr.height != target.height)
+        sampleIndex = 0;
     auto &b = w.beam;
     frame = {vec(b.eye, b.lit ? 1.f : 0.f),
              vec(b.forward, b.edge),
@@ -266,8 +277,12 @@ double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDra
         hdr = texture(MTLPixelFormatRGBA16Float, (int)target.width, (int)target.height);
     Cmd cmd = [queue commandBuffer];
     cmd.label = @"Timelapse | fluid, fire, BVH, rays, HDR and spray";
-    simulate(cmd, ticks);
-    buildAS(cmd, w);
+    // Additional camera samples reuse the same scene and never advance simulation time.
+    if (!sampleIndex) {
+        simulate(cmd, ticks);
+        buildAS(cmd, w);
+    }
+    frame.count.y = sampleIndex;
     draw(cmd, target);
     if (drawable)
         [cmd presentDrawable:drawable];

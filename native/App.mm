@@ -110,12 +110,8 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
 @interface Overlay : NSView {
   @public
     World *world;
-  @public
     double gpuMS;
-  @public
-    unsigned count;
-  @public
-    BOOL info, muted, high;
+    BOOL info, muted;
 }
 @end
 @implementation Overlay
@@ -152,7 +148,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         }
         if (w.phase == Phase::Paused) {
             name = @"PAUSED";
-            description = @"R  Restart     E  Explore     H  Resolution     M  Sound     I  Stats";
+            description = @"R  Restart     E  Explore     M  Sound     I  Stats";
             action = @"CLICK TO RESUME";
         }
         if (w.phase == Phase::Cleared) {
@@ -222,16 +218,13 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
              13 * s, white);
     }
     if (info || w.phase != Phase::Running) {
-        NSString *quality = count == LIMIT_DROPS ? @"10M" : count == 2097152 ? @"2M" : @"524K";
-        NSString *stats = [NSString stringWithFormat:@"METAL RT   /   %@ WATER   /   %@%@", quality,
-                                                     high ? @"HIGH" : @"BALANCED", muted ? @"   MUTE" : @""];
+        NSString *stats = muted ? @"METAL RT   /   10M WATER   /   MUTE" : @"METAL RT   /   10M WATER";
         CGFloat right = width - x - 316 * s;
         text(stats, right, height - 54 * s, 11.4 * s, soft);
         if (info) {
             text([NSString
                      stringWithFormat:@"GPU  %.2f ms   /   %d FIRE CELLS", gpuMS, FIRE_X * FIRE_Y * FIRE_Z],
                  right, height - 76 * s, 11.4 * s, gold());
-            text(@"1   524K     2   2M     3   10M     H   HD", right, height - 97 * s, 11 * s, soft);
         }
     }
 }
@@ -245,6 +238,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     Overlay *hud;
     bool held[128], mouse, rightMouse, shift, captured, dirty;
     double last, accumulator;
+    unsigned sampleIndex;
 }
 - (void)pauseGame;
 - (void)releaseMouse;
@@ -261,10 +255,9 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     self.paused = NO;
     self.enableSetNeedsDisplay = NO;
     w.reset(0);
-    engine = std::make_unique<MetalEngine>(device, res(), DEFAULT_DROPS);
+    engine = std::make_unique<MetalEngine>(device, res());
     hud = [[Overlay alloc] initWithFrame:self.bounds];
     hud->world = &w;
-    hud->high = YES;
     hud.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     hud.wantsLayer = YES;
     [self addSubview:hud];
@@ -277,10 +270,10 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     return self;
 }
 - (void)resizeTarget {
-    if (!hud || self.bounds.size.height < 1)
+    if (!hud || self.bounds.size.height < 1 || self.bounds.size.width < 1)
         return;
-    double scale = (hud->high ? 1920. : 1280.) / self.bounds.size.width;
-    scale = std::min(scale, (hud->high ? 1200. : 840.) / self.bounds.size.height);
+    double scale = double(FRAME_WIDTH) / self.bounds.size.width;
+    scale = std::min(scale, double(FRAME_HEIGHT) / self.bounds.size.height);
     self.drawableSize =
         CGSizeMake(round(self.bounds.size.width * scale), round(self.bounds.size.height * scale));
     dirty = true;
@@ -369,28 +362,8 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         dirty = true;
         return;
     }
-    if (k == 4) {
-        hud->high = !hud->high;
-        [self resizeTarget];
-        return;
-    }
     if (k == 3) {
         [self.window toggleFullScreen:nil];
-        return;
-    }
-    if (k >= 18 && k <= 20) {
-        unsigned n = k == 18 ? DEFAULT_DROPS : k == 19 ? 2097152 : LIMIT_DROPS;
-        if (n != engine->count()) {
-            try {
-                engine->setCount(n);
-                w.reset(w.mission);
-                [self releaseMouse];
-            } catch (const std::exception &err) {
-                NSLog(@"%s", err.what());
-            }
-        }
-        hud->info = YES;
-        dirty = true;
         return;
     }
     if (w.phase != Phase::Running) {
@@ -480,14 +453,16 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         levels->fire = on ? w.beam.rate(fireBase + V{0, 1.7f, 0}) : 0.f;
     } else
         accumulator = 0;
-    if (!dirty)
+    if (dirty)
+        sampleIndex = 0;
+    if (sampleIndex >= STILL_SAMPLES)
         return;
     auto drawable = self.currentDrawable;
     if (!drawable)
         return;
     try {
-        hud->gpuMS = engine->render(w, ticks, drawable.texture, drawable);
-        hud->count = engine->count();
+        hud->gpuMS = engine->render(w, sampleIndex ? 0 : ticks, drawable.texture, drawable, sampleIndex);
+        ++sampleIndex;
         hud.needsDisplay = YES;
         dirty = false;
     } catch (const std::exception &err) {
@@ -561,7 +536,7 @@ int main(int argc, const char **argv) {
             try {
                 auto device = MTLCreateSystemDefaultDevice();
                 printf("Metal device %s, raytracing=%d\n", device.name.UTF8String, device.supportsRaytracing);
-                tl::MetalEngine renderer(device, res(), stress ? LIMIT_DROPS : DEFAULT_DROPS);
+                tl::MetalEngine renderer(device, res());
                 NSString *output = argc > 2 ? @(argv[2]) : @".";
                 [NSFileManager.defaultManager createDirectoryAtPath:output
                                         withIntermediateDirectories:YES

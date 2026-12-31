@@ -21,7 +21,8 @@ class MetalEngine {
     Tex surfaces[6];
     Tex field, ages, env, hdr, gas[2], velocity, flow, div, pressure[2];
     Geometry mesh;
-    unsigned n, pass = 0;
+    static constexpr unsigned n = WATER_PARTICLES;
+    unsigned pass = 0;
     bool needsSeed = true;
     Frame frame{};
     Tex texture(MTLPixelFormat format, int w, int h, int depth = 1);
@@ -34,10 +35,10 @@ class MetalEngine {
                   std::initializer_list<Tex> textures, int frameSlot = -1);
 
   public:
-    MetalEngine(id<MTLDevice> device, NSString *resources, unsigned particles);
-    void setCount(unsigned particles);
+    MetalEngine(id<MTLDevice> device, NSString *resources);
     void reset() { needsSeed = true; }
-    double render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable = nil);
+    double render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable = nil,
+                  unsigned sampleIndex = 0);
     unsigned count() const { return n; }
     size_t triangleCount() const { return mesh.vertices.size() / 3; }
     std::vector<F> sampleDrops();

@@ -57,30 +57,57 @@ float3 flameMin(constant Frame &f) {
     return f.fire.xyz - float3(fireSize.x * .5f, .06f, fireSize.z * .5f);
 }
 
+// A spread of wave numbers keeps the grazing highlights irregular. Return
+// displacement and its two analytic derivatives so reflected rays follow the
+// same surface the camera intersected.
+float3 swell(float2 xz, float age) {
+    const float4 kx0 = float4(.51f, 1.71f, -1.28f, .19f);
+    const float4 kz0 = float4(1.8f, -.72f, -2.19f, 3.37f);
+    const float4 kx1 = float4(-2.62f, 3.415f, 1.38f, -4.15f);
+    const float4 kz1 = float4(1.02f, 1.14f, 4.82f, 3.07f);
+    const float4 amp0 = float4(.054f, .023f, .021f, .019f);
+    const float4 amp1 = float4(.018f, .016f, .014f, .012f);
+    float4 a = kx0 * xz.x + kz0 * xz.y - age * float4(2, 1.7, 2.42, 2.9);
+    float4 b = kx1 * xz.x + kz1 * xz.y - age * float4(2.67, 2.91, 3.36, 3.68);
+    float4 u = cos(a) * amp0, v = cos(b) * amp1;
+    return float3(dot(sin(a), amp0) + dot(sin(b), amp1), dot(kx0, u) + dot(kx1, v),
+                  dot(kz0, u) + dot(kz1, v));
+}
 kernel void seedWater(device Particle *drops [[buffer(0)]], uint id [[thread_position_in_grid]]) {
     uint s = id + 3371;
     float u = random01(s), t = random01(s), v = random01(s), j = random01(s), k = random01(s);
     float3 pos, vel;
     if (k < .82f) {
         // Seed a breaking sheet with finite thickness, a curling lip and airborne foam.
-        float x = -16.8f + 18.7f * u;
-        float amp = exp(-powr(abs((x + 7.4f) / 7.35f), 2.f));
-        float h = .58f + 10.03f * amp + .29f * sin(x * 3.6f + t * 4) + .14f * sin(x * 7.8f);
-        float z = -17.35f + 3.33f * cos((t + .061f) * 5.77f) + .067f * x;
-        float spread = (v - .5f) * (.83f + 1.5f * (1.f - t));
-        float jet = (k < .055f) ? j * j * 2.35f : 0.f;
-        if (jet > 0) {
-            t = .935f + .065f * v;
-            z = -17.35f + 3.33f * cos((t + .061f) * 5.77f) + .067f * x;
-        }
-        pos = float3(x - 3.61f * sin(4.1f * t) * amp + jet * .62f, t * h - .14f + jet * (1.44f - .41f * jet),
-                     z + spread + jet + .14f * sin(x * 4.8f + t));
-        vel = float3(.7f + t * 2.6f, 2.f + 3.5f * sin(4.02f * t) - jet, 1.1f + t * 4.f);
+        float x = -17.9f + 21.8f * u;
+        // Cross sections roll forward through the lip. The angle, thickness
+        // and point of collapse vary along the crest.
+        float swell = 1 - smoothstep(-5.6f, 4.14f, x);
+        float wind = fractal(float3(.52f * x, 1.3f, 7.2f)) - .5f;
+        float height = .135f + swell * (10.66f + .78f * sin(.36f * x - 2.8f) + 1.8f * wind);
+        float jet = k < .055f ? j * j : 0.f;
+        if (jet > 0)
+            t = .84f + .16f * t;
+        float theta = t * (3.69f + .36f * sin(.48f * x) + .85f * wind);
+        float grit = fractal(float3(.87f * x, 3.f * t, .2f)) - .5f;
+        float width = (v - .5f) * (1.96f - 1.62f * t) * (.11f + .89f * swell);
+        float along = (3.95f + width) * sin(theta) * swell;
+        float lift = .5f * height * (1 - cos(theta));
+        float tumble = (.25f + 1.68f * t * t) * grit;
+        float feather = jet * (1.24f + 1.5f * random01(s));
+        pos = float3(x - .54f * along + feather * .62f + tumble,
+                     lift - .12f + width * cos(theta) * .61f + tumble + feather * (1.39f - .53f * feather),
+                     -14.6f - .92f * along - .13f * x + width * .43f + tumble + .38f * wind + feather);
+        vel = float3(.9f + t * 2.6f, 1.55f + 4.17f * sin(theta) - feather, 1.1f + t * 4.f);
     } else {
-        float r = random01(s), side = (u < .5f) ? -1.f : 1.f;
-        float x = -3.67f + 4.52f * v;
-        pos = float3(x + side * (.63f + r * r * 3.f) + .62f * sin(15 * j), .12f + t * t * (1.08f + 4.1f * r),
-                     -11.05f + x * .52f + side * (1.33f + r * 2.27f) + .54f * cos(15 * j));
+        // A fan of spray rises off each pontoon, with thinner, faster jets at the edge.
+        float r = random01(s), side = u < .5f ? -1.f : 1.f;
+        float x = -3.7f + 4.9f * v;
+        float power = .38f + 1.03f * (1 - v) + .31f * sin(18 * v);
+        float plume = t * t * (.85f + 1.98f * r) * power;
+        float spread = .88f + r * r * 2.2f + .31f * plume;
+        pos = float3(x - side * .59f * spread + .51f * sin(j * 14), .026f + plume,
+                     -10.66f + x * .73f + side * .85f * spread + .49f * cos(j * 14));
         vel = float3((v - .5f) * 4.f, j * 8.f - 2.f, side * (.35f + t * 2.7f));
     }
     drops[id] = {float4(pos, k), float4(vel, 0)};
@@ -137,7 +164,7 @@ kernel void advanceWater(device Particle *drops [[buffer(0)]], constant Frame &f
     v += dt * (clamp(pressure, -51.f, 51.f) + visc + float3(0, -9.81f, 0));
     v = clamp(v, -25.f, 25.f);
     p += v * dt;
-    float surface = .086f * sin(1.8f * p.z + .51f * p.x - 2 * a.v.w);
+    float surface = swell(p.xz, a.v.w).x;
     if (p.y < surface) {
         p.y = surface + .001f;
         v.y = abs(v.y) * .19f;
@@ -166,12 +193,15 @@ kernel void seedFlame(texture3d<half, access::write> gas [[texture(0)]],
                       uint3 i [[thread_position_in_grid]]) {
     float3 q = (float3(i) + .5f) / fireDim;
     float3 p = (q - float3(.5, 0, .5)) * fireSize;
-    float n = fractal(p * 1.85f);
-    float r = length(p.xz - float2(.078f * p.y + .17f * sin(3 * p.y), .18f * cos(4 * p.y)));
-    float mask = 1 - smoothstep(.13f, 1.21f, r + .091f * p.y - 2.44f * (n - .5f));
-    float hot = mask * saturate(1.32f - .196f * p.y + 1.06f * (n - .5f));
-    float soot = saturate(1.45f - r + .96f * (n - .5f)) * smoothstep(.83f, 2.66f, p.y) *
-                 (1 - smoothstep(4.f, 7.f, p.y)) * n;
+    float3 qn = p * float3(1.42, .79, 1.42);
+    float n = fractal(qn + 2.4f * fractal(qn * 1.8f));
+    float height = p.y;
+    float2 plume = p.xz - float2(.12f * height + .26f * sin(2.51f * height), .17f * cos(3.6f * height));
+    float r = length(float2(abs(plume.x) - .53f * saturate(1 - .31f * height), plume.y));
+    float mask = 1 - smoothstep(.12f, 1.06f, r + .105f * height - 2.47f * (n - .5f));
+    float hot = mask * saturate(1.36f - .255f * height + 1.33f * (n - .5f));
+    float soot = saturate(1.07f + .083f * height - r + 1.74f * (n - .5f)) * smoothstep(1.18f, 2.93f, height) *
+                 (1 - smoothstep(5.72f, 7.17f, height)) * (.58f + 1.23f * n);
     gas.write(half4(float4(hot, mask * exp(-p.y), soot, 0)), i);
     velocity.write(half4(float4(.43f * mask, 3.31f * hot + soot, 0, 0)), i);
 }

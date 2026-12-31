@@ -9,6 +9,14 @@ static void check(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
 }
+static std::vector<uint32_t> pixels(Tex target) {
+    std::vector<uint32_t> data(target.width * target.height);
+    [target getBytes:data.data()
+         bytesPerRow:target.width * 4
+          fromRegion:MTLRegionMake2D(0, 0, target.width, target.height)
+         mipmapLevel:0];
+    return data;
+}
 static void save(Tex target, NSString *path) {
     NSUInteger w = target.width, h = target.height;
     NSBitmapImageRep *img = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
@@ -70,15 +78,56 @@ static void gameChecks() {
 }
 void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     gameChecks();
-    auto target = renderer.offscreen(1280, 800);
+    auto target = renderer.offscreen(FRAME_WIDTH, FRAME_HEIGHT);
     World w;
     w.reset(0);
     w.run();
     renderer.render(w, 0, target);
     printf("RT scene %zu triangles, %u particles, %d fire cells\n", renderer.triangleCount(),
            renderer.count(), FIRE_X * FIRE_Y * FIRE_Z);
-    save(target, [dir stringByAppendingPathComponent:@"harbor.png"]);
+    check(renderer.count() == 10000000 && target.width == 1920 && target.height == 1200,
+          "Maximum quality contract failed");
+    auto first = pixels(target);
     auto original = renderer.sampleDrops();
+    auto cold = renderer.readGas();
+    for (unsigned i = 1; i < STILL_SAMPLES; i++)
+        @autoreleasepool {
+            renderer.render(w, 0, target, nil, i);
+        }
+    check(cold == renderer.readGas(), "Static accumulation advanced fire");
+    auto frozen = renderer.sampleDrops();
+    check(memcmp(frozen.data(), original.data(), original.size() * sizeof(F)) == 0,
+          "Static accumulation advanced water");
+    save(target, [dir stringByAppendingPathComponent:@"harbor.png"]);
+    auto refined = pixels(target);
+
+    w.beam.aim(fireBase);
+    renderer.render(w, 0, target);
+    w.reset(0);
+    w.run();
+    renderer.render(w, 0, target);
+    auto fresh = pixels(target);
+    size_t different = 0, detail = 0;
+    double error = 0, delta = 0;
+    for (size_t i = 0; i < first.size(); i++) {
+        different += first[i] != fresh[i];
+        detail += first[i] != refined[i];
+        for (int k : {0, 8, 16}) {
+            int b = (first[i] >> k) & 255;
+            error += abs(b - int((fresh[i] >> k) & 255));
+            delta += abs(b - int((refined[i] >> k) & 255));
+        }
+    }
+    printf("Frame reset: %zu pixels differ by %.7f levels mean across image, %zu refined (%.5f mean)\n",
+           different, error / (first.size() * 3), detail, delta / (first.size() * 3));
+    // A fresh BVH can resolve coincident triangle edges differently. Allow
+    // <0.01% changed pixels and <0.001 code values per channel on average.
+    // The simulation checks above remain bit-exact.
+    check(detail > first.size() / 100 && delta > first.size() * .03, "Stationary render did not refine");
+    check(different < first.size() / 10000 && error < first.size() * .003,
+          "First frame retained stale history");
+    printf("Stationary refinement: %d samples, water and gas unchanged, render history cleared\n",
+           STILL_SAMPLES);
     auto gas = renderer.readGas();
     w.beam.aim(V{-7, 5, -16});
     w.beam.lit = true;
@@ -142,7 +191,7 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     w.reset(0);
     w.run();
     w.beam.lit = true;
-    int frames = stress ? 12 : 60;
+    int frames = stress ? 180 : 60;
     std::vector<double> results;
     auto start = std::chrono::steady_clock::now();
     for (int j = 0; j < frames; j++)
@@ -154,30 +203,19 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
         }
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::sort(results.begin(), results.end());
-    printf("1280x800, %d frames x 2 ticks, GPU median %.2f ms, p95 %.2f ms, wall %.2f ms/frame\n", frames,
+    printf("1920x1200, %d frames x 2 ticks, GPU median %.2f ms, p95 %.2f ms, wall %.2f ms/frame\n", frames,
            results[frames / 2], results[frames * 95 / 100], elapsed * 1000 / frames);
-    if (!stress) {
-        auto high = renderer.offscreen(1920, 1200);
-        renderer.reset();
-        w.reset(0);
-        w.run();
-        renderer.render(w, 0, high);
-        save(high, [dir stringByAppendingPathComponent:@"high.png"]);
-        w.beam.aim(V{-6, 6, -16});
+    if (stress) {
         start = std::chrono::steady_clock::now();
         for (int i = 0; i < 60; i++)
             @autoreleasepool {
-                w.step({0, 0, true, false});
-                w.step({0, 0, true, false});
-                renderer.render(w, 2, high);
+                w.beam.aim(V{-7, 6, -16});
+                for (int k = 0; k < 4; k++)
+                    w.step({0, 0, true, false});
+                renderer.render(w, 4, target);
             }
-        printf("1920x1200, 60 frames x 2 ticks, wall %.2f ms/frame\n",
+        printf("1920x1200, 60 frames x 4 ticks, wall %.2f ms/frame\n",
                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() * 1000 / 60);
-        renderer.setCount(2097152);
-        renderer.render(w, 2, target);
-        check(renderer.sampleDrops().size() == 65536, "Particle resizing failed");
-        renderer.setCount(DEFAULT_DROPS);
-        renderer.render(w, 0, target);
     }
     puts("PASS");
 }

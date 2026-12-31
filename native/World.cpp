@@ -81,7 +81,7 @@ void World::reset(int index) {
         float sign = i % 2 ? 1.f : -1.f, k = float(i);
         b.p = {sign * (3.7f + .95f * k), .62f + fmodf(k, 3.f) * 1.2f, -3.f - .26f * k - .1f * k * k};
         if (i == 1)
-            b.p = {2.25f, 1.06f, -4.87f};
+            b.p = {2.11f, 1.34f, -5.53f};
         b.v = {sign * .55f, .15f * k, .42f};
         b.omega = {1.2f * sign, .63f, k * .26f};
         b.q = turn(k * .57f, normalized(V{1, .4f, .6f}));

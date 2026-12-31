@@ -13,7 +13,7 @@ xcrun clang++ "${flags[@]}" native/Icon.mm -framework Cocoa -o dist/icon
 dist/icon dist/Timelapse.iconset
 iconutil -c icns dist/Timelapse.iconset -o "$res/Timelapse.icns"
 cp native/Info.plist "$app/Contents/"
-cp native/Sizes.h native/Sim.metal native/Render.metal src/assets/sky.jpg native/textures/*.jpg "$res/"
+cp native/Sizes.h native/Sim.metal native/Render.metal native/textures/cape_hill_4k.hdr native/textures/*.jpg "$res/"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
