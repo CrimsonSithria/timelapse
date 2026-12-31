@@ -5,6 +5,7 @@
 #define FIRE_Y 144
 #define FIRE_Z 72
 #define SEA_SIDE 256
+#define WATER_CELL_INTS 5
 #define WATER_PARTICLES 10000000
 #define FRAME_WIDTH 1920
 #define FRAME_HEIGHT 1200

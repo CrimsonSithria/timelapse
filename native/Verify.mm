@@ -76,6 +76,53 @@ static void gameChecks() {
     check(simd_length(w.debris[0].p - frozen) == 0, "Debris moved in darkness");
     puts("CPU PASS: three rescues, collision, retry, sand, rigid body and freeze");
 }
+// Sample the actual solver before and after a light sweep. The fourth
+// position component marks sheet (<1), spray and Otter ejecta (>=2).
+static void checkImpact(MetalEngine &renderer, Tex target, NSString *dir) {
+    World w;
+    w.reset(0);
+    w.run();
+    renderer.reset();
+    renderer.render(w, 0, target);
+    auto seed = renderer.sampleDrops();
+    for (unsigned i = 0; i < 18; ++i) {
+        @autoreleasepool {
+            w.beam.aim(w.plane + V{-1.96f, 1.04f, .22f});
+            for (int k = 0; k < 4; ++k)
+                w.step({0, 0, true, false});
+            renderer.render(w, 4, target);
+        }
+    }
+    auto hit = renderer.sampleDrops();
+    unsigned impacts = 0, breakup = 0, fromSheet = 0, slow = 0, fast = 0;
+    for (size_t i = 0; i < hit.size(); i += 2) {
+        check(std::isfinite(simd_length(hit[i])) && std::isfinite(simd_length(hit[i + 1])),
+              "Invalid water state after impact");
+        impacts += seed[i].w < 2 && hit[i].w >= 2;
+        breakup += seed[i].w < 1 && hit[i].w >= 1;
+        fromSheet += seed[i].w < 1 && hit[i].w >= 2;
+        float age = hit[i + 1].w;
+        slow += age > .002f && age < .16f;
+        fast += age > .26f;
+    }
+    printf("Otter: %u new impact spray particles, %u sheet separations in %zu samples, %.3f s of flight\n",
+           impacts, breakup, hit.size() / 2, w.flight);
+    printf("Direct sheet-to-aircraft spray %u, slow water %u, fast water %u\n", fromSheet, slow, fast);
+    check(w.flight > .02f && impacts > 18, "Moving aircraft did not produce spray");
+    check(breakup > 10 && fromSheet > 8, "The liquid sheet missed the aircraft");
+    check(slow > 10 && fast > 10, "Water did not advance at different rates");
+    check(renderer.gridMatchesRebuild(), "Phase transfer lost particles at the wing");
+    w.step({});
+    w.beam.aim(w.plane + V{-.91f, .18f, 0});
+    renderer.render(w, 4, target);
+    auto frozen = renderer.sampleDrops();
+    check(!memcmp(frozen.data(), hit.data(), hit.size() * sizeof(F)), "Spray moved after releasing beam");
+    for (unsigned i = 1; i < STILL_SAMPLES; ++i)
+        @autoreleasepool {
+            renderer.render(w, 0, target, nil, i);
+        }
+    save(target, [dir stringByAppendingPathComponent:@"impact.png"]);
+}
 void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     gameChecks();
     auto target = renderer.offscreen(FRAME_WIDTH, FRAME_HEIGHT);
@@ -253,6 +300,7 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     }
     check(renderer.gridMatchesRebuild(), "Grid momentum does not match full scatter");
     puts("Full particle scatter matches the incremental mass and momentum grid");
+    checkImpact(renderer, target, dir);
     puts("PASS");
 }
 } // namespace tl

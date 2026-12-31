@@ -79,11 +79,7 @@ bool shadow(primitive_acceleration_structure scene, float3 origin, float3 dir, f
 // Sample the same base-color maps on secondary rays as on the camera ray.
 // The small roughness footprint suppresses shimmer in distant water reflections.
 using SurfaceMaps = array<texture2d<float>, SURFACE_COUNT>;
-float3 reflected(primitive_acceleration_structure scene, device const Vertex *v, float3 origin, float3 dir,
-                 texture2d<float> env, SurfaceMaps maps, float lod = 0) {
-    Hit h = closest(scene, v, origin, dir, 110.f);
-    if (h.mat.w < 0)
-        return worldLight(dir, env, lod);
+float3 bounceLight(Hit h, SurfaceMaps maps, float lod) {
     if (h.mat.w == 4.f)
         return h.mat.rgb * 5.f;
     int k = int(h.mat.w);
@@ -100,6 +96,13 @@ float3 reflected(primitive_acceleration_structure scene, device const Vertex *v,
     }
     return h.mat.rgb *
            (float3(.17, .23, .28) * (.74f + .43f * h.n.y) + sunlight * 1.8f * saturate(dot(sunDir, h.n)));
+}
+float3 reflected(primitive_acceleration_structure scene, device const Vertex *v, float3 origin, float3 dir,
+                 texture2d<float> env, SurfaceMaps maps, float lod = 0) {
+    Hit h = closest(scene, v, origin, dir, 110.f);
+    if (h.mat.w < 0)
+        return worldLight(dir, env, lod);
+    return bounceLight(h, maps, lod);
 }
 float3 fireRay(float3 o, float3 d, float limit, texture3d<half> gas, constant Frame &f,
                thread float &transmit) {
@@ -151,6 +154,7 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
     float3 base = float3(.002, .018, .025);
     bool lit = !shadow(scene, p + n * .023f, sunDir, 60.f);
     float thickness = 0;
+    float3 through = exp(-sub.dist * float3(1.56f, .86f, .73f));
     if (breaker) {
         // Integrate optical thickness towards the sun. A thin edge transmits
         // green-blue light while the core absorbs red almost immediately.
@@ -173,15 +177,26 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
                 break;
         }
         float3 extinction = exp(-float3(3.7f, 1.79f, 1.49f) * depth);
+        through = exp(-float3(3.7f, 1.79f, 1.49f) * min(depth, sub.dist)) * exp(-.21f * sub.dist);
         float crest = smoothstep(.91f, 9.3f, p.y);
         float caustic = .33f + 1.23f * fractal(p * float3(1.89, .58, 1.42));
         float forwardScatter = .22f + .78f * powr(saturate(dot(d, sunDir)), 4.f);
         float3 behind = min(float3(1.66f), worldLight(normalize(mix(d, bent, .64f)), env, 3.5f));
-        base = float3(.003, .018, .026) * (1.f + .47f * crest + .64f * caustic);
-        base += behind * extinction * float3(.135, .345, .35) * (.45f + .55f * crest);
+        base = float3(.002, .012, .016) * (1.f + .58f * crest + .74f * caustic);
+        base += behind * extinction * float3(.105, .235, .237) * (.45f + .55f * crest);
         if (lit)
-            base += float3(.035, .228, .205) * transmitted * caustic * (.08f + crest) * forwardScatter;
-        refl *= .39f + .61f * saturate(.44f + n.y);
+            base += float3(.042, .191, .178) * transmitted * caustic * (.08f + crest) * forwardScatter;
+        // Foam in the rolling pocket catches skylight only through
+        // the overhang. Sample the density above the hit point.
+        float shade = 0;
+        for (int i = 0; i < 6; ++i) {
+            float3 q = (p + float3(-.16f, 1, .18f) * (.29f + i * .87f) - waterMin) / waterBox;
+            shade += min(1.f, float(field.sample(border3, q).w) * 2.5f);
+        }
+        float openness = .34f + .66f * exp(-1.46f * shade);
+        refl *= (.196f + .66f * saturate(.27f + n.y)) * openness;
+        base *= .55f + .45f * openness;
+        foam *= .49f + .51f * openness;
     } else {
         // Integrate the nearby breaking sheet along rays reflected by the ocean.
         float2 span = interval(p, r, waterMin, waterMin + waterBox);
@@ -195,7 +210,7 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
         }
     }
     if (sub.mat.w >= 0)
-        base = mix(base, sub.mat.rgb * .51f, exp(-sub.dist * .84f));
+        base = mix(base, bounceLight(sub, maps, 1.42f), through);
     float3 c = mix(base, refl, fres);
     float spec = powr(saturate(dot(r, sunDir)), 1450.f) * 7.1f + .25f * powr(saturate(dot(r, sunDir)), 158.f);
     if (lit)
@@ -225,6 +240,11 @@ float3 mappedNormal(device const Vertex *v, float3 n, float3 bump) {
     bitangent *= sign(dot(bitangent, (e * b.x - g * a.x) * sign(det)));
     return normalize(n * max(.19f, bump.z) + tangent * bump.x + bitangent * bump.y);
 }
+float mistSample(texture3d<half> lattice, float3 q) {
+    constexpr sampler tile(coord::normalized, address::repeat, filter::linear);
+    float3 u = fract(q);
+    return float(lattice.sample(tile, (floor(q) + .5f + u * u * (3 - 2 * u)) / float(lattice.get_width())).x);
+}
 kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                        device const Vertex *vs [[buffer(1)]], constant Frame &f [[buffer(2)]],
                        texture2d<float> env [[texture(0)]], texture3d<half> field [[texture(1)]],
@@ -232,6 +252,8 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                        texture2d<half, access::read_write> hdr [[texture(4)]],
                        array<texture2d<float>, SURFACE_COUNT> maps [[texture(5)]],
                        texture3d<half> foamHistory [[texture(5 + SURFACE_COUNT)]],
+                       texture3d<half> phases [[texture(6 + SURFACE_COUNT)]],
+                       texture3d<half> mistNoise [[texture(7 + SURFACE_COUNT)]],
                        uint2 gid [[thread_position_in_grid]]) {
     uint sampleId = f.count.y;
     float2 jitter = fract(.5f + float2(.75487767f, .56984029f) * float(sampleId));
@@ -277,40 +299,48 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             }
         }
     }
-    // Ray march the same grid used by pressure transfer, including a sub-cell
-    // refinement of the first liquid surface. Thin mist is drawn as droplets later.
+    // Trace coherent water and entrained spray independently. At a float
+    // or the wing the same ray can see mist, a sheet and the aircraft behind it.
     float2 span = interval(o, d, waterMin, waterMin + waterBox);
     bool breaker = false;
-    float mist = 0;
+    float mist = 0, sunMist = 0;
     float3 waveN = 0;
     float froth = 0;
-    for (float t = span.x; t < min(span.y, dist); t += .108f) {
-        float3 q = (o + d * t - waterMin) / waterBox;
-        float rho = float(field.sample(border3, q).w);
-        // Sparse spray by the floats is translucent and rendered as points.
+    constexpr float iso = .118f;
+    constexpr float step = .101f;
+    for (float t = span.x; t < min(span.y, dist); t += step) {
         float3 at = o + d * t;
-        if (at.y < .47f) {
-            // Density deposited at sea level becomes bubbles and mist, so a
-            // band of splashes cannot form a solid vertical wall.
-            float blend = smoothstep(.1f, .47f, at.y);
-            mist += min(1.f, rho) * .016f * (1 - blend);
-            rho *= blend * blend;
-        }
-        float sprayZone =
-            smoothstep(-14.8f, -12.9f, at.z) * smoothstep(-5.8f, -3.2f, at.x) * smoothstep(.015f, .17f, at.y);
-        if (sprayZone > .01f && rho < sprayZone * 17.f) {
-            mist += .019f * rho;
+        float3 q = (at - waterMin) / waterBox;
+        float2 mass = float2(phases.sample(border3, q).xy);
+        if (mass.x + mass.y < .0008f)
+            continue;
+        float above = smoothstep(.04f, .49f, at.y);
+        float rho = mass.x * above;
+        if (rho < iso) {
+            float haze = min(.72f, mass.y) * .56f + min(.24f, mass.x) * .37f;
+            if (haze > .003f) {
+                float age = float(foamHistory.sample(border3, q).y);
+                float3 air = at - float3(1.36f, -.86f, 1.42f) * age;
+                float3 billow = air * float3(3.82f, 2.7f, 3.31f);
+                float wisps = .57f * mistSample(mistNoise, billow) +
+                              .27f * mistSample(mistNoise, billow * 2.14f + 7.23f) +
+                              .16f * mistSample(mistNoise, billow * 4.4f - 3.12f);
+                float lace = mistSample(mistNoise, air * float3(12.4f, 7.12f, 15.3f) + wisps * 4.9f);
+                float vapor = smoothstep(.32f, .79f, .67f * wisps + .33f * lace);
+                float depth = step * haze * (.074f + 2.47f * vapor * vapor) * (.2f + .8f * above);
+                float shadowMass = float(phases.sample(border3, q + sunDir * .34f / waterBox).x) +
+                                   float(phases.sample(border3, q + sunDir * 1.14f / waterBox).x);
+                mist += depth;
+                sunMist += depth * exp(-3.51f * shadowMass);
+            }
             continue;
         }
-        if (rho < .239f) {
-            mist += .054f * rho;
-            continue;
-        }
-        float prior = t - .108f;
-        float hi = t;
-        for (int k = 0; k < 3; k++) {
+        float prior = t - step, hi = t;
+        for (int k = 0; k < 4; k++) {
             float mid = (prior + hi) * .5f;
-            if (field.sample(border3, (o + d * mid - waterMin) / waterBox).w > .239h)
+            float3 m = o + d * mid;
+            float r = float(phases.sample(border3, (m - waterMin) / waterBox).x);
+            if (r * smoothstep(.04f, .49f, m.y) > iso)
                 hi = mid;
             else
                 prior = mid;
@@ -320,10 +350,10 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
         q = (o + d * hi - waterMin) / waterBox;
         for (int k = 0; k < 3; k++) {
             float3 h = 0;
-            h[k] = 1.41f / waterDim[k];
-            waveN[k] = float(field.sample(border3, q - h).w) - float(field.sample(border3, q + h).w);
+            h[k] = .94f / waterDim[k];
+            waveN[k] = float(phases.sample(border3, q - h).x) - float(phases.sample(border3, q + h).x);
         }
-        waveN = normalize(waveN - d * .185f);
+        waveN = normalize(waveN - d * .034f);
         break;
     }
     float3 p = o + d * dist;
@@ -342,14 +372,22 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float a = fractal(cascade), b = fractal(cascade * 3.5f + 3.4f);
             float fine = noise3(cascade * 12.1f + 2.57f * b);
             float3 streak = float3(a, b, fine) - .5f;
-            n = normalize(waveN + streak * (.46f + .68f * air.x));
+            float3 rippled = q * float3(5.16f, 2.8f, 4.41f) + (5.f * eddy + 2.34f * b);
+            float3 detail =
+                float3(noise3(rippled + 2.51f), noise3(rippled - 3.86f), noise3(rippled * 2.13f)) - .5f;
+            n = normalize(waveN + streak * (.52f + .67f * air.x) + detail * (.37f + .39f * air.x));
             float crust = smoothstep(6.42f, 10.58f, p.y);
             float strands = .47f * a + .34f * b + .19f * fine;
-            float crest = smoothstep(.72f, 1.13f, strands + .39f * crust + .23f * air.x);
+            float crest = smoothstep(.77f, 1.14f, strands + .32f * crust + .18f * air.x);
             float lace = smoothstep(.612f, .778f, .61f * strands + .39f * eddy + .125f * air.x);
             float veins = smoothstep(.54f, .85f, b * .72f + fine * .28f) * smoothstep(.42f, .78f, eddy);
+            float whitewater = smoothstep(.008f, .218f, float(phases.sample(border3, location).y));
+            float rush = smoothstep(2.1f, 6.74f, -flow.y);
+            float streaks = smoothstep(.48f, .73f, .49f * b + .29f * fine + .22f * eddy);
             froth =
-                saturate(crest + .45f * lace + .34f * veins + .56f * (1 - smoothstep(.05f, 1.31f, p.y)) * b);
+                saturate(.77f * crest + .39f * lace + .27f * veins + whitewater * (.14f + .59f * streaks) +
+                         rush * (.045f + .31f * streaks) + .66f * (1 - smoothstep(.05f, 1.31f, p.y)) * b);
+            froth = saturate(froth * (.51f + .71f * fine));
         } else {
             float2 xz = p.xz;
             float2 slope = swell(xz, age).yz;
@@ -367,10 +405,11 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float3 q0 = (float3(p.x, .14, p.z) - waterMin) / waterBox;
             float density = float(field.sample(border3, q0).w);
             float bubbles = float(foamHistory.sample(border3, q0).x);
-            float wash = 1 - exp(-1.72f * density - .53f * mist - 1.17f * bubbles);
+            float plume = float(phases.sample(border3, q0).y);
+            float wash = 1 - exp(-1.72f * density - .53f * mist - 1.17f * bubbles - 5.35f * plume);
             float foamNoise = .39f * a + .48f * b + .24f * c;
             froth = smoothstep(.692f - .159f * wash, .814f - .115f * wash, foamNoise) * (.09f + .58f * wash);
-            froth += .034f * wash;
+            froth += (.043f + .33f * smoothstep(.47f, .68f, b)) * wash;
         }
         c = liquid(p, d, n, froth, breaker, scene, vs, env, field, gas, maps, f);
     } else if (hit.mat.w < 0)
@@ -427,6 +466,15 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                 float3 tangent = abs(local.z) > 1.05f && local.y > .41f ? f.lateral.xyz : f.longitudinal.xyz;
                 n = normalize(n + tangent * (joint * .095f + stud * .14f + .016f * (salt - .5f)));
                 rough = clamp(rough + .19f * (salt - .5f) - .095f * stud, .14f, .59f);
+                // Water on enamel darkens the pigment. Vary the film with
+                // the local spray and break up its specular reflection.
+                float3 wet = (p + .104f * n - waterMin) / waterBox;
+                float2 splash = float2(phases.sample(border3, wet).xy);
+                float film = 1 - exp(-6.f * splash.x - 15.f * splash.y);
+                float rivulet = fractal(local * float3(17.1f, 4.31f, 19.56f) + 2.9f * salt);
+                rough = mix(rough, .073f + .081f * rivulet, film);
+                n = normalize(n + tangent * film * (rivulet - .5f) * .36f);
+                col *= 1.f - .21f * film;
             }
             col *= .81f + .22f * wear + .14f * grain;
             n = mappedNormal(vs + hit.start, n, float3(wear - .5f, grain - .5f, 16.f));
@@ -502,7 +550,7 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float3 fireLight =
                 float3(11, 2.55, .27) * saturate(dot(normalize(delta), n)) / (1 + dot(delta, delta));
             light += fireLight;
-            float spot = localRate(p, f);
+            float spot = localRate(p, f) * exp(-mist * 1.32f);
             if (kind != 6)
                 light += float3(3.1, 2.73, 2.15) * spot * (.24f + .76f * saturate(-dot(n, d))) /
                          (1 + dist * dist * .004f);
@@ -550,8 +598,13 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                 mix(float3(.212, .302, .392), float3(.79, .513, .316), powr(saturate(dot(d, sunDir)), 12.f)),
                 haze);
     }
-    c = mix(c, mix(float3(.34, .439, .48), float3(.89, .71, .54), powr(saturate(dot(d, sunDir)), 13.f)),
-            1.f - exp(-mist * .69f));
+    if (mist > .0001f) {
+        float sun = powr(saturate(dot(d, sunDir)), 8.f);
+        float3 cloud = float3(.172f, .209f, .235f) + sunlight * (.116f + .63f * sun) * sunMist / mist;
+        cloud +=
+            f.eye.w * float3(.38f, .33f, .28f) * smoothstep(f.forward.w, f.fire.w, dot(d, f.forward.xyz));
+        c = mix(c, cloud, 1.f - exp(-mist));
+    }
     c += sunlight * .087f * exp(-9.f * length(d - sunDir));
     float transmission = 1;
     float3 emitted = fireRay(o, d, dist, gas, f, transmission);
@@ -610,23 +663,35 @@ struct Drop {
     float range, brightness, alpha;
     float2 stretch;
     float radius;
+    float2 glint;
 };
 vertex Drop waterPoint(uint id [[vertex_id]], device const Particle *ps [[buffer(0)]],
-                       constant Frame &f [[buffer(1)]]) {
+                       constant Frame &f [[buffer(1)]], texture3d<half> phases [[texture(0)]]) {
     Particle a = ps[id * f.count.z];
     float3 d = a.p.xyz - f.eye.xyz;
     float z = dot(d, f.forward.xyz);
-    float scale = float(f.count.w) / max(1.f, z);
-    float r = float(scramble(id) >> 8) / 16777216.f;
-    float size = scale * (.0041f + .047f * powr(r, 4.f));
-    float2 velocity = float2(dot(a.v.xyz, f.right.xyz), -dot(a.v.xyz, f.up.xyz));
-    float2 motion = velocity * .092f;
-    float alpha = a.p.w > .82f || a.p.w < .055f ? .67f : .117f;
     float4 p = float4(dot(d, f.right.xyz) / (f.right.w * f.up.w), dot(d, f.up.xyz) / f.right.w, z * .5f, z);
-    if (a.p.y < .06f || z < .21f)
-        p = float4(-2, -2, 0, 1);
-    float diameter = clamp(size, 1.f, 9.f);
-    return {p, diameter, length(d), .68f + localRate(a.p.xyz, f), alpha * min(1.f, size), motion, diameter};
+    float3 q = (a.p.xyz - waterMin) / waterBox;
+    float2 mass = float2(phases.sample(border3, q, level(0)).xy);
+    float dispersed = a.p.w >= 1.f ? 1.f : 1.f - smoothstep(.034f, .19f, mass.x);
+    if (a.p.y < .058f || z < .21f || dispersed < .004f)
+        return {float4(-2, -2, 0, 1), 1.f, 0, 0, 0, float2(0), 1.f, float2(0)};
+    float scale = float(f.count.w) / max(1.f, z);
+    uint state = id + 147;
+    float r = float(scramble(id * f.count.z + 147) >> 8) / 16777216.f;
+    float size = scale * (.0041f + .0121f * r * r + .022f * powr(r, 16.f));
+    float2 velocity = float2(dot(a.v.xyz, f.right.xyz), -dot(a.v.xyz, f.up.xyz));
+    float light = localRate(a.p.xyz, f);
+    float2 stretch = velocity * (.071f + .113f * light);
+    float diameter = clamp(size * (1.f + .56f * length(stretch)), 1.f, 11.f);
+    float sun = powr(saturate(dot(normalize(d), sunDir)), 8.f);
+    float shadow = float(phases.sample(border3, q + sunDir * .67f / waterBox, level(0)).x);
+    float sparkle = (.29f + .88f * sun) * exp(-2.76f * shadow) * (.19f + 4.12f * powr(random01(state), 6.f));
+    float gain = .217f + sparkle + light * .69f;
+    float alpha = dispersed * (a.p.w >= 2.f ? .87f : .71f) * min(1.f, size) / (1.f + 2.18f * mass.y);
+    float2 glint = float2(dot(sunDir, f.right.xyz), -dot(sunDir, f.up.xyz));
+    return {p,     diameter, length(d), gain,
+            alpha, stretch,  diameter,  normalize(glint + float2(.01f, -.12f)) * .59f};
 }
 fragment half4 spray(Drop s [[stage_in]], float2 pc [[point_coord]], texture2d<half> hdr [[texture(0)]],
                      constant Frame &f [[buffer(0)]]) {
@@ -635,18 +700,17 @@ fragment half4 spray(Drop s [[stage_in]], float2 pc [[point_coord]], texture2d<h
     float2 p = pc * 2 - 1;
     float2 axis = normalize(s.stretch + float2(.0001f, 0));
     float2 minor = float2(-axis.y, axis.x);
-    p += minor * dot(p, minor) * min(.92f, length(s.stretch));
+    p += minor * dot(p, minor) * min(1.73f, length(s.stretch));
     float r = dot(p, p);
-    if (r > 1 || depth < s.range - .07f)
+    if (r > 1 || depth < s.range - .023f)
         discard_fragment();
-    // Shaded ellipsoidal drops. Bend the background through the droplet,
-    // retaining the golden reflection on the side facing the sun.
     float facing = sqrt(saturate(1 - r));
     float2 offset = p * (s.radius * 1.7f / float(f.count.w));
     float3 refracted = float3(hdr.sample(smooth3, uv - offset).rgb);
-    float3 bent = refracted / (.6f + refracted);
-    float shine = powr(saturate(1 - length(p - float2(.35, -.35))), 6.f);
-    float3 color = mix(float3(.41, .61, .73), float3(1, .83, .63), uv.x);
-    float3 c = (.31f * bent + color * (.38f + .73f * sq(1 - facing) + 9.4f * shine)) * s.brightness;
-    return half4(half3(c), half(s.alpha * smoothstep(0.f, .27f, facing)));
+    float3 bent = refracted / (.53f + refracted);
+    float shine = exp(-14.f * dot(p - s.glint, p - s.glint));
+    float3 color =
+        float3(.61f, .68f, .76f) * (.39f + .51f * sq(1 - facing)) + sunlight * (.17f + 4.24f * shine);
+    float3 c = .46f * bent + color * s.brightness;
+    return half4(half3(c), half(s.alpha * smoothstep(0.f, .29f, facing)));
 }

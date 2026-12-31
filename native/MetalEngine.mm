@@ -72,6 +72,7 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
     deposit = compute(@"deposit");
     normalizeGrid = compute(@"normalizeGrid");
     advanceWater = compute(@"advanceWater");
+    waterLight = compute(@"waterLight");
     aerate = compute(@"aerate");
     oceanClock = compute(@"oceanClock");
     seedFlame = compute(@"seedFlame");
@@ -155,9 +156,37 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
         loadMap([NSString stringWithFormat:@"otter_%@.png", label], YES);
     require(slot == SURFACE_COUNT, @"Material slots missing");
     drops = [dev newBufferWithLength:n * 2 * sizeof(F) options:MTLResourceStorageModePrivate];
-    sums = [dev newBufferWithLength:WATER_X * WATER_Y * WATER_Z * 16 options:MTLResourceStorageModePrivate];
+    sums = [dev newBufferWithLength:WATER_X * WATER_Y * WATER_Z * WATER_CELL_INTS * sizeof(int32_t)
+                            options:MTLResourceStorageModePrivate];
     require(drops && sums, @"Could not allocate particle buffers");
     field = texture(MTLPixelFormatRGBA16Float, WATER_X, WATER_Y, WATER_Z);
+    phases = texture(MTLPixelFormatRG16Float, WATER_X, WATER_Y, WATER_Z);
+    light = texture(MTLPixelFormatR16Float, WATER_X, WATER_Y, WATER_Z);
+    // The spray ray march samples this periodic 3D lattice many times
+    // along each camera ray. Let the texture unit interpolate its corners.
+    constexpr unsigned side = 64;
+    auto lattice = [MTLTextureDescriptor new];
+    lattice.textureType = MTLTextureType3D;
+    lattice.pixelFormat = MTLPixelFormatR8Unorm;
+    lattice.width = lattice.height = lattice.depth = side;
+    lattice.usage = MTLTextureUsageShaderRead;
+    lattice.storageMode = MTLStorageModeShared;
+    mistNoise = [dev newTextureWithDescriptor:lattice];
+    require(mistNoise != nil, @"Cannot allocate spray noise");
+    std::vector<uint8_t> noise(side * side * side);
+    uint32_t seed = 589172u;
+    for (auto &v : noise) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        v = uint8_t(seed >> 24);
+    }
+    [mistNoise replaceRegion:MTLRegionMake3D(0, 0, 0, side, side, side)
+                 mipmapLevel:0
+                       slice:0
+                   withBytes:noise.data()
+                 bytesPerRow:side
+               bytesPerImage:side * side];
     ages = texture(MTLPixelFormatR32Float, SEA_SIDE, SEA_SIDE);
     auto volume = [&](MTLPixelFormat fmt) { return texture(fmt, FIRE_X, FIRE_Y, FIRE_Z); };
     for (int i = 0; i < 2; i++) {
@@ -192,7 +221,7 @@ void MetalEngine::scatter(Cmd cmd) {
     [clear fillBuffer:sums range:NSMakeRange(0, sums.length) value:0];
     [clear endEncoding];
     dispatch(cmd, deposit, {n, 1, 1}, {drops, sums}, {});
-    dispatch(cmd, normalizeGrid, waterGrid, {sums}, {field}, 1);
+    dispatch(cmd, normalizeGrid, waterGrid, {sums}, {field, phases}, 1);
 }
 void MetalEngine::fireTick(Cmd cmd) {
     dispatch(cmd, burn, fireGrid, {}, {gas[pass], velocity, gas[1 - pass], flow}, 0);
@@ -206,16 +235,19 @@ void MetalEngine::fireTick(Cmd cmd) {
 void MetalEngine::simulate(Cmd cmd, int ticks) {
     if (needsSeed) {
         pass = foamPass = 0;
-        dispatch(cmd, seedWater, {n, 1, 1}, {drops}, {});
+        lastPose = frame;
+        dispatch(cmd, seedWater, {n, 1, 1}, {drops}, {}, 1);
         scatter(cmd);
         dispatch(cmd, seedFlame, fireGrid, {}, {gas[0], velocity});
         frame.count.y = 0;
-        dispatch(cmd, aerate, waterGrid, {}, {field, foam[1], foam[0]}, 0);
+        dispatch(cmd, aerate, waterGrid, {}, {field, foam[1], foam[0], light}, 0);
         dispatch(cmd, oceanClock, seaGrid, {}, {ages}, 0);
         needsSeed = false;
     }
-    if (!frame.eye.w)
+    if (!frame.eye.w) {
+        lastPose = frame;
         return;
+    }
     // Conservatively cull the gas volume only if its entire bounding sphere
     // is outside the light cone. Independent ping-pong indices keep foam live.
     V offset = frame.fire.xyz + V{0, 3.54f, 0} - frame.eye.xyz;
@@ -224,15 +256,34 @@ void MetalEngine::simulate(Cmd cmd, int ticks) {
     bool heat = z >= -4.94f &&
                 simd_length(offset - z * frame.forward.xyz) * edge - z * sqrtf(1 - edge * edge) < 4.94f;
     frame.count.y = 1;
+    // Interpolate the moving collision hull for each 120 Hz fluid step.
+    // Both linear and angular velocity matter at the ends of the wings.
+    Frame goal = frame;
+    if (ticks > 0) {
+        float invDt = 1.f / (ticks * tick);
+        frame.motion = vec((goal.plane.xyz - lastPose.plane.xyz) * invDt, 0);
+        V spin = cross(lastPose.longitudinal.xyz, goal.longitudinal.xyz) +
+                 cross(lastPose.vertical.xyz, goal.vertical.xyz) +
+                 cross(lastPose.lateral.xyz, goal.lateral.xyz);
+        frame.spin = vec(spin * (.5f * invDt), 0);
+    }
     for (int i = 0; i < ticks; i++) {
-        dispatch(cmd, advanceWater, {n, 1, 1}, {drops, sums}, {field}, 2);
-        dispatch(cmd, normalizeGrid, waterGrid, {sums}, {field}, 1);
-        dispatch(cmd, aerate, waterGrid, {}, {field, foam[foamPass], foam[1 - foamPass]}, 0);
+        float u = float(i + 1) / ticks;
+        frame.plane = simd_mix(lastPose.plane, goal.plane, u);
+        frame.longitudinal = simd_normalize(simd_mix(lastPose.longitudinal, goal.longitudinal, u));
+        frame.lateral = vec(
+            normalized(cross(frame.longitudinal.xyz, simd_mix(lastPose.vertical, goal.vertical, u).xyz)), 0);
+        frame.vertical = vec(cross(frame.lateral.xyz, frame.longitudinal.xyz), 0);
+        dispatch(cmd, waterLight, waterGrid, {}, {phases, light}, 0);
+        dispatch(cmd, advanceWater, {n, 1, 1}, {drops, sums}, {field, light}, 2);
+        dispatch(cmd, normalizeGrid, waterGrid, {sums}, {field, phases}, 1);
+        dispatch(cmd, aerate, waterGrid, {}, {field, foam[foamPass], foam[1 - foamPass], light}, 0);
         foamPass = 1 - foamPass;
         dispatch(cmd, oceanClock, seaGrid, {}, {ages}, 0);
         if (heat)
             fireTick(cmd);
     }
+    lastPose = frame = goal;
 }
 void MetalEngine::buildAS(Cmd cmd, const World &w) {
     mesh.build(w);
@@ -294,6 +345,8 @@ void MetalEngine::draw(Cmd cmd, Tex target) {
     [e setTexture:ages atIndex:3];
     [e setTexture:hdr atIndex:4];
     [e setTexture:foam[foamPass] atIndex:5 + SURFACE_COUNT];
+    [e setTexture:phases atIndex:6 + SURFACE_COUNT];
+    [e setTexture:mistNoise atIndex:7 + SURFACE_COUNT];
     for (unsigned i = 0; i < SURFACE_COUNT; i++)
         [e setTexture:surfaces[i] atIndex:5 + i];
     [e dispatchThreads:MTLSizeMake(target.width, target.height, 1)
@@ -309,6 +362,7 @@ void MetalEngine::draw(Cmd cmd, Tex target) {
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [r setRenderPipelineState:spray];
     [r setVertexBuffer:drops offset:0 atIndex:0];
+    [r setVertexTexture:phases atIndex:0];
     [r setVertexBytes:&frame length:sizeof(frame) atIndex:1];
     [r setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
     [r drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:n / frame.count.z];
@@ -330,7 +384,9 @@ double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDra
              vec(axes.columns[0], 0),
              vec(axes.columns[1], 0),
              vec(axes.columns[2], 0),
-             {n, 0, std::max(1u, n / 350000u), unsigned(target.height)}};
+             {},
+             {},
+             {n, 0, std::max(1u, n / 870000u), unsigned(target.height)}};
     if (!hdr || hdr.width != target.width || hdr.height != target.height)
         hdr = texture(MTLPixelFormatRGBA16Float, (int)target.width, (int)target.height);
     Cmd cmd = [queue commandBuffer];

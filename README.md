@@ -20,6 +20,8 @@ The build produces a locally signed `dist/Timelapse.app`. The application bundle
 
 Click to start a mission. Hold the beam on the aircraft cabin or engine to advance the flight. Release it to freeze the plane. On the second and third flights, aim at each hanging load and lift it. Release the light while the load is high, then use a focused beam to avoid restarting its motor as the plane passes under it.
 
+To see the impact up close, light the water just above the rear cabin where the wing meets the fuselage. Release the beam mid-splash and walk sideways to see the frozen droplets from another angle.
+
 Press **E** to explore the frozen harbor with the aircraft and hoists parked. Sweep the beam across the curling wave, follow individual objects as they fall or light the fire on the floating platform. Walk back along the dock to find the sand and reeds.
 
 | Action | Mac controls |
@@ -35,7 +37,7 @@ Press **E** to explore the frozen harbor with the aircraft and hoists parked. Sw
 
 ## The harbor
 
-The DHC-3 Otter has an animated propeller, a modeled cabin and a radial engine. Its fuselage and pontoons use simplified moving colliders. Coast scans and maritime crates carry their original texture coordinates, with wetness and roughness responding to the waterline. The renderer retains the scan vertices across frames and refits the ray-tracing acceleration structure between rebuilds.
+The DHC-3 Otter has an animated propeller, a modeled cabin and a radial engine. Simplified moving collision surfaces cover the fuselage, main wing, tail and floats. The solver interpolates the aircraft pose at each fluid step. It uses the relative velocity of the water and the moving surface to distinguish glancing contact from an impact that scatters spray. Coast scans and maritime crates carry their original texture coordinates, with wetness and roughness responding to the waterline. The renderer retains the scan vertices across frames and refits the ray-tracing acceleration structure between rebuilds.
 
 ## Engine
 
@@ -43,11 +45,11 @@ The native game always runs at its highest settings. It simulates 10,000,000 wat
 
 The native [C++ simulation](native/World.cpp) advances in 1/120 s steps. Angular falloff gives each sample a local step that reaches zero outside the flashlight cone. The aircraft follows a flight curve, with rigid, buoyant debris, motorized cargo, animated foliage and footprints in a sand height field.
 
-The [Metal simulation](native/Sim.metal) transfers mass and momentum to a 160 × 96 × 112 grid, samples pressure gradients and viscosity, and integrates the water particles. The grid retains frozen particles and updates the mass and momentum of moving particles. Water velocity transports a separate aeration field that forms and dissipates foam. A 112 × 144 × 72 volume models advected fuel, heat and smoke. It applies buoyancy, turbulent forcing and six pressure iterations per active step.
+The [Metal simulation](native/Sim.metal) transfers mass and momentum to a 160 × 96 × 112 grid, samples pressure gradients and viscosity, and integrates the water particles. The grid retains frozen particles and updates the mass and momentum of moving particles. It tracks sheets and dispersed spray separately. Droplets experience size-dependent drag and can splash again when they hit the sea. Water velocity transports a separate aeration field that forms and dissipates foam. A 112 × 144 × 72 volume models advected fuel, heat and smoke. It applies buoyancy, turbulent forcing and six pressure iterations per active step.
 
-The [renderer](native/Render.metal) traces camera, shadow, occlusion, reflection and refraction rays against triangle geometry. The same 4K HDR environment supplies the sky, diffuse lighting and glossy reflections. The renderer uses GGX highlights, short-range diffuse bounces, thin-lens sampling and a finite solar disk for soft shadows. Refracted rays march through the breaking sheet. The renderer estimates optical depth along the view and sunlight directions from particle density and integrates flame emission and smoke absorption through the gas volume. The renderer adds depth-tested spray and tone maps an HDR image. [MetalEngine.mm](native/MetalEngine.mm) owns GPU scheduling and buffers. [App.mm](native/App.mm) provides the macOS window, input, HUD and synthesized sound.
+The [renderer](native/Render.metal) traces camera, shadow, occlusion, reflection and refraction rays against triangle geometry. The same 4K HDR environment supplies the sky, diffuse lighting and glossy reflections. The renderer uses GGX highlights, short-range diffuse bounces, thin-lens sampling and a finite solar disk for soft shadows. Refracted rays march through the breaking sheet. The renderer estimates optical depth along the view and sunlight directions from particle density and integrates flame emission and smoke absorption through the gas volume. The renderer integrates mist along the camera ray and shades wet paint near the water. It tone maps the HDR image and adds depth-tested droplets that stretch along their projected velocity. [MetalEngine.mm](native/MetalEngine.mm) owns GPU scheduling and buffers. [App.mm](native/App.mm) provides the macOS window, input, HUD and synthesized sound.
 
-The breaking wave uses a bounded grid. All particles participate in the water solver. A subset supplies visible spray points. The open ocean uses the same wave spectrum for particle contact and ray intersections. Light controls simulation time by angle and range, so geometry shadows do not stop the time field. The fixed step is independent of the presentation rate. The game caps catch-up at four ticks per rendered frame, so heavy loads can slow time.
+The breaking wave starts mid-impact with a procedurally seeded plunging crest, an incoming swell and airborne spray. It uses a bounded grid. All particles participate in the water solver. A subset supplies visible spray points. The open ocean uses the same wave spectrum for particle contact and ray intersections. The beam controls time by angle and range. Liquid and spray attenuate the beam for particles and foam deeper in the wave. Solid geometry shadows do not stop the time field. The fixed step is independent of the presentation rate. The game caps catch-up at four ticks per rendered frame, so heavy loads can slow time.
 
 ## Verify
 
@@ -56,7 +58,7 @@ The breaking wave uses a bounded grid. All particles participate in the water so
 ./native/build.sh --stress
 ```
 
-The test executable runs all three rescue paths, collision and retry checks, checks sand and rigid-body motion, and reads back GPU data to verify water motion, freezing, fire locality and reset. It checks that still-frame refinement leaves the simulation frozen and clears its history on the next first sample. The tests check the aircraft paint, foam locality and the incremental grid against a full particle scatter. The stress run also measures four simulation steps per frame. It writes actual offscreen renders to `dist/verify` or `dist/stress` and reports frame timings. Use `MTL_DEBUG_LAYER=1` for Metal API validation.
+The test executable runs all three rescue paths, collision and retry checks, checks sand and rigid-body motion, and reads back GPU data to verify water motion, freezing, fire locality and reset. It checks that still-frame refinement leaves the simulation frozen and clears its history on the next first sample. The tests check the aircraft paint, foam locality and the incremental grid against a full particle scatter. The impact test tracks particles converted into spray by contact with the moving Otter, verifies the frozen state after the beam is released and saves `impact.png`. The stress run also measures four simulation steps per frame. It writes actual offscreen renders to `dist/verify` or `dist/stress` and reports frame timings. Use `MTL_DEBUG_LAYER=1` for Metal API validation.
 
 ## Browser edition
 

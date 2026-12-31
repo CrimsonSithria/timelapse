@@ -99,9 +99,10 @@ static_assert(sizeof(Vertex) == 64);
 struct Frame {
     F eye, forward, right, up, fire, plane;
     F longitudinal, vertical, lateral;
+    F motion, spin;
     simd_uint4 count;
 };
-static_assert(sizeof(Frame) == 160);
+static_assert(sizeof(Frame) == 192);
 
 struct Geometry {
     std::vector<Vertex> vertices, otter, propeller, crate;
