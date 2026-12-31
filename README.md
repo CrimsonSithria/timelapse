@@ -1,78 +1,66 @@
-# Timelapse
+# Timelapse · Storm Run
 
-Time advances only inside your flashlight beam. Guide a rescue launch through a breaking wave in **Storm Run**, or switch to three floatplane missions at sunset.
+Guide a rescue launch through a breaking wave. Your flashlight controls local time. Let go and the spray hangs in the air, the boat stops and the shift clock keeps ticking.
 
-![Storm Run in the Metal renderer, with spray breaking over the wheelhouse](docs/storm-run.jpg)
+![The launch breaking through the wave at the start of Storm Run](docs/storm-run.jpg)
 
-## Run the Mac game
+## Play on a Mac
 
-Use an Apple Silicon Mac with Metal ray tracing support, macOS 14 or newer and the Xcode command-line tools. This project was tested on an M5 Pro. The build uses C++20, Apple frameworks and the system Metal shader compiler. It needs no game engine installation, package manager, accounts or network calls at runtime.
+Use an Apple Silicon Mac with Metal ray tracing, macOS 14 or newer and the Xcode command-line tools. The game was tested on an Apple M5 Pro.
 
-```sh
+~~~sh
 git clone https://github.com/CrimsonSithria/timelapse.git
 cd timelapse
 ./native/build.sh --run
-```
+~~~
 
-The build produces a locally signed `dist/Timelapse.app`. The application bundles all art and shaders. Shader compilation happens on the device at startup. The build has no Developer ID signature or notarization.
+The build creates a locally signed app at **dist/Timelapse.app**. It bundles the models, textures and shaders and needs no network connection during play. It has no Developer ID signature or notarization.
 
-## Play
+## One shift, 15 minutes
 
-**Storm Run** opens first. Click to start, then hold the light on the red buoy to your right until the lamp turns green. Aim at the wheelhouse and follow the boat out of the channel. Release the beam to freeze the spray. The boat waits for the channel signal before it moves.
+Bring **24 people** home. Each dispatch sends you to a raft carrying one to three people. A full shift lasts 900 seconds of active play even if you reach the target early. Pausing or switching to another app stops the clock.
 
-**Press B** to return to the other scenario's start screen. Switching resets the current run.
+1. Hold the flashlight on the red channel buoy until it turns green. Find the orange raft by its red flare.
+2. Light the flare, then keep the beam on the boat as it heads out. On rough crossings, follow the marker down the curling wave first.
+3. Hold on the raft while the crew runs a line. Starting six minutes into the shift, keep **Shift** held during pickup to narrow the beam.
+4. Track the launch back to the harbor. Turn left and light the pier lamp to complete the delivery. Each person delivered earns 100 points. Beat the dispatch deadline to earn 100 more plus 25 points per consecutive on-time trip. Late deliveries still count.
 
-![A native Metal frame with the rescue floatplane, suspended wave and burning drums](docs/metal-harbor.jpg)
+![The second watch requires following the breaking crest with the beam](docs/crest.jpg)
 
-**Floatplane missions** begin at Breakwater. Hold the beam on the aircraft cabin or engine to advance the flight. Release it to freeze the plane. On the second and third flights, aim at each hanging load and lift it. Release the light while the load is high, then use a focused beam to avoid restarting its motor as the plane passes under it.
-
-To see the impact up close, light the water just above the rear cabin where the wing meets the fuselage. Release the beam mid-splash and walk sideways to see the frozen droplets from another angle.
-
-Press **E** to explore the frozen harbor with the boat or aircraft parked. Sweep the beam across the curling wave, follow individual objects as they fall or light the fire on the floating platform in the floatplane missions. Walk back along the dock to find the sand and reeds.
-
-| Action | Mac controls |
+| Control | Action |
 | --- | --- |
-| Switch between Storm Run and the floatplane missions | B |
-| Aim | Mouse or arrow keys |
-| Shine | Hold left click or Space |
-| Focus | Hold Shift or right mouse while shining |
-| Walk | W A S D |
-| Pause or resume | Escape or P |
-| Restart current mission | R |
-| Switch between mission and exploration | E |
-| Toggle fullscreen, sound or GPU statistics | F, M or I |
+| Click or Return | Start, resume or play again |
+| Mouse or arrow keys | Aim |
+| Hold left mouse or Space | Shine |
+| Hold Shift or right mouse | Zoom and focus |
+| W A S D | Walk on the pier |
+| Escape or P | Pause or resume |
+| R while paused | Restart the shift |
+| F / M / I | Full screen / sound / frame statistics |
 
-## The harbor
-
-The rescue launch is an original 3D model generated in [Geometry.cpp](native/Geometry.cpp). The boat follows a scripted course with pitch, heave and roll. The flared bow and wheelhouse deflect water particles in the flashlight beam. A second channel in the ocean time map records foam from the hull and the motors. The searchlight scatters in the mist and the buoy casts colored reflections on the water.
-
-The DHC-3 Otter has an animated propeller, a modeled cabin and a radial engine. Simplified moving collision surfaces cover the fuselage, main wing, tail and floats. The solver interpolates the aircraft pose at each fluid step. It uses the relative velocity of the water and the moving surface to distinguish glancing contact from an impact that scatters spray. Coast scans and maritime crates carry their original texture coordinates, with wetness and roughness responding to the waterline. The renderer retains the scan vertices across frames and refits the ray-tracing acceleration structure between rebuilds.
+The five three-minute watches change the sea state, flare drift, bonus deadlines and visibility. Your highest completed score stays on the Mac. The boat follows guided routes. The player controls its movement with light from the pier.
 
 ## Engine
 
-The native game always runs at its highest settings. It simulates 10,000,000 water particles and 1,161,216 fire cells, and fits the drawable within 1920 × 1200 while preserving the window aspect ratio. There is no automatic quality reduction. When the scene and camera stop moving, the renderer combines 16 samples per pixel and then idles. Movement, resizing and flashlight input reset the accumulation.
+[Engine.c](native/Engine.c) owns the 120 Hz simulation, time field, navigation, pickup and scoring. [Scene.c](native/Scene.c) loads the scanned shore and local model meshes, transforms moving geometry and builds the changing rescue line. [Audio.m](native/Audio.m) mixes stereo surf, motor sounds and objective cues. The runtime uses C17, Objective-C for macOS and the Metal API, and Metal shaders. The offline art tool in [tools/bake_launch.cpp](tools/bake_launch.cpp) is optional.
 
-The native [C++ simulation](native/World.cpp) advances in 1/120 s steps. Angular falloff gives each sample a local step that reaches zero outside the flashlight cone. The aircraft follows a flight curve, with rigid, buoyant debris, motorized cargo, animated foliage and footprints in a sand height field.
+[Sim.metal](native/Sim.metal) advances 10 million water particles on a bounded 160 × 96 × 112 grid. It tracks bulk water and spray separately. A new breaker is seeded on each dispatch. A separate pool of 98,304 droplets follows the moving bow beyond the grid. The open ocean is a displaced surface with a local clock and foam history. The flashlight samples angle and distance. Water and mist attenuate the time field. The beam can advance an objective even when a solid object partially blocks the view.
 
-The [Metal simulation](native/Sim.metal) transfers mass and momentum to a 160 × 96 × 112 grid, samples pressure gradients and viscosity, and integrates the water particles. The grid retains frozen particles and updates the mass and momentum of moving particles. It tracks sheets and dispersed spray separately. Droplets experience size-dependent drag and can splash again when they hit the sea. Water velocity transports a separate aeration field that forms and dissipates foam. A 112 × 144 × 72 volume models advected fuel, heat and smoke. It applies buoyancy, turbulent forcing and six pressure iterations per active step.
-
-The [renderer](native/Render.metal) traces camera, shadow, occlusion, reflection and refraction rays against triangle geometry. Each scenario uses its own 4K HDR environment for the sky, diffuse lighting and glossy reflections. The renderer uses GGX highlights, short-range diffuse bounces, thin-lens sampling and a finite solar disk for soft shadows. Refracted rays march through the breaking sheet. The renderer estimates optical depth along the view and sunlight directions from particle density and integrates flame emission and smoke absorption through the gas volume. The renderer integrates mist along the camera ray and shades wet paint near the water. It tone maps the HDR image and adds depth-tested droplets that stretch along their projected velocity. [MetalEngine.mm](native/MetalEngine.mm) owns GPU scheduling and buffers. [App.mm](native/App.mm) provides the macOS window, input, HUD and synthesized sound.
-
-The breaking wave starts mid-impact with a procedurally seeded plunging crest, an incoming swell and airborne spray. It uses a bounded grid. All particles participate in the water solver. A subset supplies visible spray points. The open ocean uses the same wave spectrum for particle contact and ray intersections. The beam controls time by angle and range. Liquid and spray attenuate the beam for particles and foam deeper in the wave. Solid geometry shadows do not stop the time field. The fixed step is independent of the presentation rate. The game caps catch-up at four ticks per rendered frame, so heavy loads can slow time.
+[Render.metal](native/Render.metal) traces the harbor geometry, reflections and shadows, integrates mist and samples the refracted view through water. [Renderer.m](native/Renderer.m) queues up to two frames with separate vertex buffers and periodically rebuilds the acceleration structure. The renderer fits the window within 1920 × 1200 at fixed quality. A stationary camera accumulates 16 samples and then idles. Heavy loads can slow the water solver, which processes at most five steps per rendered frame. Shift time and navigation continue to count all active ticks.
 
 ## Verify
 
-```sh
+~~~sh
 ./native/build.sh --verify
-./native/build.sh --stress
-```
+MTL_DEBUG_LAYER=1 ./native/build.sh --stress
+~~~
 
-The test executable checks the buoy, channel clearance, hull spray and replay in Storm Run. It also runs all three floatplane rescue paths, collision and retry checks, checks sand and rigid-body motion, and reads back GPU data to verify water motion, freezing, fire locality and reset. It checks that still-frame refinement leaves the simulation frozen and clears its history on the next first sample. The tests check the aircraft paint, foam locality and the incremental grid against a full particle scatter. The impact test tracks particles converted into spray by contact with the moving Otter, verifies the frozen state after the beam is released and saves `impact.png`. The stress run also measures four simulation steps per frame. It writes actual offscreen renders to `dist/verify` or `dist/stress` and reports frame timings. Use `MTL_DEBUG_LAYER=1` for Metal API validation.
+The [test harness](native/Verify.m) simulates a successful and an unattended shift at 108,000 ticks each. It checks pause, recovery focus, all five watches, deadlines, replay, moving and frozen droplets, and the grid against an independent rebuild. The stress test also measures 300 offscreen frames with four fluid updates each. Both modes write actual Metal captures under dist.
 
-## Browser edition
-
-The original [WebGL prototype](docs/breakwater.jpg) and its [build plan](PLAN.md) remain available. With Node.js and npm installed, run `npm ci` and `npm run build`, then open `dist/Timelapse.html`. Run `npm test` for simulation checks or `npm run playtest` for a browser playthrough with Chrome installed. The browser game uses a smaller ballistic spray simulation. The GPU fluid, fire and ray tracing features are in the native build.
+After building, run **./native/preview.sh** with FFmpeg installed to record a first rescue with synchronized stereo sound at 30 fps. The recording uses scripted aiming, the game simulation and the same HUD as interactive play.
 
 ## Credits
 
-The flashlight mechanic was inspired by [Justin Ankrom’s demonstration](https://x.com/jankrom123/status/2138474705061310571). The native game adapts [helijah’s DHC-3 Otter with floats](https://sketchfab.com/3d-models/de-havilland-canada-dhc-3-otter-with-floats-d894595eba534fbdb8ad1a331bc47f8f) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), with optimized geometry, an independently animated propeller and a new finish. See [asset credits and conversion instructions](native/ASSETS.md) for the aircraft, coastal scans and crate. Poly Haven provided the CC0 environments and textures, including [Ocean View Lookout](https://polyhaven.com/a/ocean_view_lookout) for Storm Run, [Cape Hill](https://polyhaven.com/a/cape_hill) for the floatplane missions, [The Sky Is On Fire](https://polyhaven.com/a/the_sky_is_on_fire), [Weathered Brown Planks](https://polyhaven.com/a/weathered_brown_planks) and [Rusty Iron 02](https://polyhaven.com/a/rusty_iron_02). The browser game uses Three.js, Barlow Condensed and IBM Plex Mono. Its standalone build includes the dependency notices.
+The flashlight mechanic was inspired by [Justin Ankrom’s demonstration](https://x.com/jankrom123/status/2138474705061310571). The launch, raft, flashlight and pier are original. [Asset credits and conversion instructions](native/ASSETS.md) cover the Poly Haven coastal scans, materials and 4K environment.
+
+The earlier aircraft scenarios and browser experiment are available in [the previous revision](https://github.com/CrimsonSithria/timelapse/tree/2a2ad02f241e3e0f85b869ba4dc4e179844736dc).

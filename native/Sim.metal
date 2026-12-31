@@ -4,10 +4,11 @@ using namespace metal;
 using namespace raytracing;
 
 struct Frame {
-    float4 eye, forward, right, up, fire, plane;
+    float4 eye, forward, right, up, optics, vessel;
     float4 longitudinal, vertical, lateral;
     float4 motion, spin, signal;
     uint4 count;
+    float4 weather, raft;
 };
 struct Particle {
     // p.w marks bulk water [0,1), airborne spray [1,2) or hull
@@ -30,15 +31,13 @@ constant float3 waterMin(-19.2, -.48, -21.76);
 constant float3 waterDim(WATER_X, WATER_Y, WATER_Z);
 constant float cellWidth = .16;
 constant float3 waterBox = waterDim * cellWidth;
-constant float3 fireDim(FIRE_X, FIRE_Y, FIRE_Z);
-constant float3 fireSize = fireDim * .05;
 constant sampler smooth3(coord::normalized, address::clamp_to_edge, filter::linear);
 constant sampler border3(coord::normalized, address::clamp_to_zero, filter::linear);
 
 float localRate(float3 p, constant Frame &f) {
     float3 d = p - f.eye.xyz;
     float z = dot(d, f.forward.xyz);
-    return f.eye.w * smoothstep(f.forward.w, f.fire.w, z * rsqrt(max(1e-6f, dot(d, d)))) *
+    return f.eye.w * smoothstep(f.forward.w, f.optics.w, z * rsqrt(max(1e-6f, dot(d, d)))) *
            saturate((70.f - z) / 24.f);
 }
 uint scramble(uint a) {
@@ -66,9 +65,6 @@ float noise3(float3 p) {
 float fractal(float3 p) {
     return .57f * noise3(p) + .27f * noise3(p * 2.14f + 7.23f) + .16f * noise3(p * 4.4f - 3.12f);
 }
-float3 flameMin(constant Frame &f) {
-    return f.fire.xyz - float3(fireSize.x * .5f, .06f, fireSize.z * .5f);
-}
 
 // A spread of wave numbers keeps the grazing highlights irregular. Return
 // displacement and its two analytic derivatives so reflected rays follow the
@@ -86,8 +82,6 @@ float3 swell(float2 xz, float age) {
     return float3(dot(sin(a), amp0) + dot(sin(b), amp1), dot(kx0, u) + dot(kx1, v),
                   dot(kz0, u) + dot(kz1, v));
 }
-// Rounded hulls in Otter model space. Keep the wing and tail planes thin so
-// water can split around their leading edges and fall off their trailing edges.
 Contact roundedHull(float3 q, float3 halfSize, float radius) {
     float3 d = abs(q) - halfSize;
     float3 outer = max(d, 0.f);
@@ -100,32 +94,6 @@ Contact roundedHull(float3 q, float3 halfSize, float radius) {
 void nearer(thread Contact &a, Contact b) {
     if (b.distance < a.distance)
         a = b;
-}
-Contact otterHull(float3 q) {
-    float span = abs(q.z);
-    float side = q.z < 0 ? -1.f : 1.f;
-    float taper = smoothstep(-2.1f, -1.f, q.x);
-    float radius = .14f + .585f * smoothstep(-6.4f, -1.45f, q.x) - .13f * smoothstep(1.8f, 3.44f, q.x);
-    float height = mix(.45f, .18f, taper) - .2f * smoothstep(1.8f, 3.44f, q.x);
-    float3 body = q - float3(clamp(q.x, -6.6f, 2.93f), height, 0);
-    Contact hit = roundedHull(body, float3(0, .098f, 0), radius);
-    if (q.y > .49f) {
-        float pitch = .91f + .041f * span + .056f * (q.x - .43f);
-        float chord = 1.023f - .34f * smoothstep(6.6f, 7.75f, span);
-        Contact foil = roundedHull(q - float3(.55f, pitch, 0), float3(chord, .023f, 7.56f), .118f);
-        foil.normal = normalize(foil.normal - float3(.056f, 0, .041f * side) * foil.normal.y);
-        nearer(hit, foil);
-    }
-    if (q.y < -.68f) {
-        float rise = .32f * smoothstep(2.7f, 3.93f, q.x) + .19f * smoothstep(1.7f, 3.2f, -q.x);
-        nearer(hit, roundedHull(q - float3(.31f, -1.49f + rise, side * 1.52f), float3(3.35f, .055f, .063f),
-                                .234f));
-    }
-    if (q.x < -4.65f) {
-        nearer(hit, roundedHull(q - float3(-6.04f, 1.034f, 0), float3(.52f, .012f, 2.56f), .064f));
-        nearer(hit, roundedHull(q - float3(-6.31f, 1.21f, 0), float3(.625f, .817f, .018f), .091f));
-    }
-    return hit;
 }
 Contact rescueHull(float3 q) {
     float u = saturate((q.x + 5.14f) / 10.52f);
@@ -145,15 +113,14 @@ Contact rescueHull(float3 q) {
     return hit;
 }
 void strike(thread float3 &p, thread float3 &v, thread float &tag, constant Frame &f, uint id) {
-    float3 rel = p - f.plane.xyz;
+    float3 rel = p - f.vessel.xyz;
     if (dot(rel, rel) > 68.f)
         return;
     float3x3 axes(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
     float3 q = rel * axes;
-    bool boat = f.signal.w >= 0;
-    if (q.y > (boat ? 3.43f : 2.44f) || q.y < -1.94f || q.x > (boat ? 5.66f : 4.23f) || q.x < -7.31f)
+    if (q.y > 3.43f || q.y < -1.94f || q.x > 5.66f || q.x < -5.66f)
         return;
-    Contact h = boat ? rescueHull(q) : otterHull(q);
+    Contact h = rescueHull(q);
     if (h.distance >= 0.f)
         return;
     float3 n = axes * h.normal;
@@ -184,7 +151,7 @@ void strike(thread float3 &p, thread float3 &v, thread float &tag, constant Fram
 // overturning angle. Sparse spindrift rides above the denser rolling sheet.
 kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[buffer(1)]],
                       uint id [[thread_position_in_grid]]) {
-    uint s = id + 3371;
+    uint s = id + 3371 + (uint(f.weather.w) - 1u) * 7649u;
     float u = random01(s), t = random01(s), v = random01(s), j = random01(s), k = random01(s);
     // A SIMD group starts in the same patch, with independent jitter.
     // Nearby particles tend to enter or leave the flashlight cone together,
@@ -204,28 +171,19 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[
         float crest = fractal(float3(x * .72f, 1.41f, 8.17f));
         float y = t * mask * (8.78f + .93f * sin(x * .51f) + 1.63f * (crest - .5f));
         float fold = fractal(float3(x * 1.56f, y * .72f, 1.67f));
-        if (f.signal.w >= 0)
-            y *= .61f;
+        y *= .61f;
         float z = -20.46f - .25f * x + .412f * (crest - .5f) + 1.97f * (fold - .5f) +
                   .064f * (y - 4.95f) * (y - 4.95f) + (.87f + .24f * mask) * (v - .5f);
         pos = float3(x, y, z);
         vel = float3(.91f, 2.61f + 2.76f * fold, 1.68f + 2.2f * t);
     } else if (k < .142f) {
-        // A plunging tongue of water crosses the wing root. Trace a band
-        // of launch points back along the final fraction of the fall.
-        // After seeding, the particles have no attachment to the aircraft.
+        // Backtrace a falling sheet just before impact on the wheelhouse.
         float span = -.83f + 4.39f * u;
         float ridge = fractal(float3(1.96f * span, 1.12f, .53f));
         float chop = fractal(float3(6.82f * span, t * 5.1f, 2.17f));
-        float chord =
-            -.24f + .47f * sin(2.78f * span) + .69f * (ridge - .5f) + (v - .5f) * (.32f + .54f * chop);
         float3x3 axes(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
-        float fall = t * (.24f + .37f * ridge);
-        float3 end = f.plane.xyz + axes * float3(chord, 1.087f + .041f * abs(span), span);
-        if (f.signal.w >= 0) {
-            end = f.plane.xyz + axes * float3(-2.96f + 2.71f * u, 3.21f, .84f * (v - .5f) + chop);
-            fall = t * (.47f + .19f * ridge);
-        }
+        float3 end = f.vessel.xyz + axes * float3(-2.96f + 2.71f * u, 3.21f, .84f * (v - .5f) + chop);
+        float fall = t * (.47f + .19f * ridge);
         float3 speed = float3(1.44f + 1.52f * chop, -7.25f - 2.78f * ridge, 3.41f + 2.17f * chop);
         pos = end - speed * fall - float3(0, 4.905f * fall * fall, 0);
         pos += float3(chop - .5f, j - .5f, .47f - ridge) * (.18f + .43f * t);
@@ -235,8 +193,7 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[
         float x = -9.8f + 7.74f * u;
         float comb = fractal(float3(x * 3.71f, 1.76f, 2.8f));
         float life = t * (.52f + .67f * comb);
-        float3 start =
-            float3(x, (f.signal.w >= 0 ? 6.29f : 9.15f) + 1.36f * sin(x * .62f) + comb, -9.85f - .35f * x);
+        float3 start = float3(x, 6.29f + 1.36f * sin(x * .62f) + comb, -9.85f - .35f * x);
         float3 wind = float3(.32f + 2.65f * comb, -1.14f - 3.17f * v, .51f + 2.8f * j);
         pos = start + wind * life - float3(0, 4.905f * life * life, 0);
         vel = wind - float3(0, 9.81f * life, 0);
@@ -249,10 +206,8 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[
         float breakZone = exp(-.16f * (x + 2.45f) * (x + 2.45f));
         float wind = fractal(float3(.67f * x, 1.3f, 7.2f)) - .5f;
         float chop = fractal(float3(2.17f * x, 6.43f, 5)) - .5f;
-        if (f.signal.w >= 0) {
-            heightMask *= .68f;
-            breakZone *= 1.29f;
-        }
+        heightMask *= .68f + .067f * (f.weather.x - .68f);
+        breakZone *= 1.29f;
         float height = .21f + heightMask * (11.35f + .98f * sin(.52f * x + .75f) + 2.3f * wind);
         float curl = 3.98f + 1.04f * breakZone + .28f * sin(.85f * x) + .76f * wind + .46f * chop;
         if (lip)
@@ -267,8 +222,7 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[
         float radius = (4.82f + .58f * wind) * heightMask;
         float reach = radius * sin(theta);
         float crest = -14.61f - .297f * x + .68f * wind + .32f * sin(x * 1.27f);
-        if (f.signal.w >= 0)
-            crest += 1.16f - 1.38f * smoothstep(-4.f, .9f, x);
+        crest += 1.16f - 1.38f * smoothstep(-4.f, .9f, x);
         float lift = .5f * height * (1 - cos(theta));
         float fray = blown ? (.24f + 2.39f * random01(s)) * (.3f + .68f * random01(s) + grit) : 0.f;
         pos = float3(x + roll * (.58f * grit + .34f * riffle) + .62f * fray,
@@ -296,36 +250,23 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], constant Frame &f [[
         }
     } else if (k < .936f) {
         // Droplets already in flight at the instant the game freezes.
-        // Start along the trailing edge of the near wing and the rear cabin.
         float side = ((tile >> 14) & 255u) < 49u ? -1.f : 1.f;
         float jet = fractal(float3(19.f * u, side, 2.67f));
         float tooth = fractal(float3(72.f * u, side, 3.82f));
-        bool wing = k < .902f;
-        float span = .23f + u * 4.38f;
-        float3 root = wing ? float3(-.56f, .95f + .04f * span, side * span)
-                           : float3(-5.17f + u * 4.41f, .42f + .58f * (jet - .5f), side * (.37f + .45f * u));
         float3x3 axes(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
-        float spread = 1.f + .35f * (v - .5f);
-        float energy = (1.32f + jet * 7.94f) * spread;
+        // Paired bow fans. Start at the flare, where the displaced
+        // sheet is rolled sideways and out along either chine.
+        float bow = .26f + 4.76f * u;
+        float flank = 1.91f * (1.f - .92f * powr(u, 2.45f));
+        float3 root = float3(bow, -.49f + u * u * .64f, side * flank);
+        root.y -= .49f * bow * .48f;
         float3 launch =
-            axes * float3(1.42f + 3.68f * jet, wing ? energy * (.43f + jet * .47f) : -energy * .51f,
-                          side * (1.23f + 3.62f * jet));
-        float age = sqrt(t) * (.16f + .62f * jet + .22f * tooth);
-        if (f.signal.w >= 0) {
-            // Paired bow fans. Start at the flare, where the displaced
-            // sheet is rolled sideways and out along either chine.
-            float bow = .26f + 4.76f * u;
-            float flank = 1.91f * (1.f - .92f * powr(u, 2.45f));
-            root = float3(bow, -.49f + u * u * .64f, side * flank);
-            root.y -= .49f * bow * .48f;
-            launch =
-                axes * float3(-3.16f + jet * 1.84f, 2.04f + 6.39f * jet * jet, side * (1.19f + 3.71f * jet));
-            age = t * (.38f + .61f * tooth);
-        }
+            axes * float3(-3.16f + jet * 1.84f, 2.04f + 6.39f * jet * jet, side * (1.19f + 3.71f * jet));
+        float age = t * (.38f + .61f * tooth);
         launch.x += 3.1f * (tooth - .5f);
         launch.z += (tooth - .5f) * 5.2f;
         launch += float3(random01(s) - .5f, random01(s) - .5f, random01(s) - .5f) * (.47f + 3.08f * v * v);
-        pos = f.plane.xyz + axes * root + age * launch - float3(0, 4.905f * age * age, 0);
+        pos = f.vessel.xyz + axes * root + age * launch - float3(0, 4.905f * age * age, 0);
         vel = launch - float3(0, 9.81f * age, 0);
         tag = 1.f + k;
     } else {
@@ -536,8 +477,8 @@ kernel void oceanClock(texture2d<float, access::read_write> ages [[texture(0)]],
     float2 old = seed ? float2(0) : ages.read(i).xy;
     float dt = seed ? 0.f : localRate(p, f) / 120.f;
     float wake = old.y;
-    if (f.signal.w >= 0 && (seed || dt > 0)) {
-        float3 local = (p - f.plane.xyz) * float3x3(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
+    if (seed || dt > 0) {
+        float3 local = (p - f.vessel.xyz) * float3x3(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
         float width = abs(local.z);
         float trail = 1.81f - .046f * local.x * max(0.f, local.x) + .39f * max(0.f, -local.x - 2.f);
         float distance = (width - trail) * 1.56f;
@@ -553,93 +494,53 @@ kernel void oceanClock(texture2d<float, access::read_write> ages [[texture(0)]],
     }
     ages.write(float4(old.x + dt, wake, 0, 0), i);
 }
-
-// Fire scalar channels are temperature, fuel, soot and local age. The flow field
-// stores metres per second and the divergence before pressure projection.
-kernel void seedFlame(texture3d<half, access::write> gas [[texture(0)]],
-                      texture3d<half, access::write> velocity [[texture(1)]],
-                      uint3 i [[thread_position_in_grid]]) {
-    float3 q = (float3(i) + .5f) / fireDim;
-    float3 p = (q - float3(.5, 0, .5)) * fireSize;
-    float3 qn = p * float3(1.42, .79, 1.42);
-    float n = fractal(qn + 2.4f * fractal(qn * 1.8f));
-    float height = p.y;
-    float2 plume = p.xz - float2(.12f * height + .26f * sin(2.51f * height), .17f * cos(3.6f * height));
-    float r = length(float2(abs(plume.x) - .53f * saturate(1 - .31f * height), plume.y));
-    float mask = 1 - smoothstep(.12f, 1.06f, r + .105f * height - 2.47f * (n - .5f));
-    float hot = mask * saturate(1.36f - .255f * height + 1.33f * (n - .5f));
-    float soot = saturate(1.07f + .083f * height - r + 1.74f * (n - .5f)) * smoothstep(1.18f, 2.93f, height) *
-                 (1 - smoothstep(5.72f, 7.17f, height)) * (.58f + 1.23f * n);
-    gas.write(half4(float4(hot, mask * exp(-p.y), soot, 0)), i);
-    velocity.write(half4(float4(.43f * mask, 3.31f * hot + soot, 0, 0)), i);
-}
-kernel void burn(constant Frame &f [[buffer(0)]], texture3d<half> gas [[texture(0)]],
-                 texture3d<half> vel [[texture(1)]], texture3d<half, access::write> next [[texture(2)]],
-                 texture3d<half, access::write> flow [[texture(3)]], uint3 i [[thread_position_in_grid]]) {
-    float3 uv = (float3(i) + .5f) / fireDim, world = flameMin(f) + uv * fireSize;
-    float dt = localRate(world, f) / 120.f;
-    half4 old = gas.read(i), previous = vel.read(i);
-    if (dt == 0.f) {
-        next.write(old, i);
-        flow.write(previous, i);
+// The launch travels farther than the breaker grid. A second droplet pool
+// follows the hull, emitting sheets from each chine as the bow hits chop.
+// Existing droplets stay in world coordinates, including after a turn.
+kernel void bowWake(device Particle *wake [[buffer(0)]], constant Frame &f [[buffer(1)]],
+                    uint id [[thread_position_in_grid]]) {
+    if (!f.count.y) {
+        wake[id] = {float4(0, -1, 0, -1), float4(0)};
         return;
     }
-    float3 back = uv - float3(previous.xyz) * dt / fireSize;
-    float3 adv = float3(gas.sample(border3, back).xyz);
-    float3 v = float3(vel.sample(border3, back).xyz);
-    float3 p = world - f.fire.xyz;
-    float age = float(old.w) + dt;
-    // A pair of leaking drums at the base continuously feed the flame.
-    float r = length(float2(abs(p.x) - .6f, p.z));
-    float source = (1 - smoothstep(.26f, .7f, r)) * (1 - smoothstep(.41f, .88f, p.y));
-    float fuel = min(1.5f, adv.y + source * dt * 14);
-    float reaction = min(fuel, dt * 6.5f * smoothstep(.19f, .66f, adv.x + source));
-    float heat = clamp(adv.x + reaction * 1.33f + dt * (source * 4.f - .84f * adv.x - .21f), 0.f, 1.58f);
-    float smoke = min(1.5f, (adv.z + reaction * .58f) * exp(-.43f * dt));
-    float3 eddy = float3(sin(4 * p.z + 3 * age) + cos(5 * p.y - 6 * age), sin(6 * p.x + 4 * p.z),
-                         cos(5 * p.x - 2 * age) + sin(4 * p.y - 3 * age));
-    v += dt * (float3(1.3f, 10.8f * heat - 1.02f * smoke, 0) + eddy * (2 + 5 * heat) - v * 1.15f);
-    next.write(half4(float4(heat, fuel - reaction, smoke, age)), i);
-    flow.write(half4(float4(clamp(v, -7.f, 7.f), 0)), i);
-}
-kernel void divergence(texture3d<half> flow [[texture(0)]], texture3d<half, access::write> div [[texture(1)]],
-                       texture3d<half, access::write> pressure [[texture(2)]],
-                       uint3 i [[thread_position_in_grid]]) {
-    float3 uv = (float3(i) + .5f) / fireDim;
-    float d = 0;
-    for (uint k = 0; k < 3; k++) {
-        float3 h = 0;
-        h[k] = 1.f / fireDim[k];
-        d += float(flow.sample(smooth3, uv + h)[k]) - float(flow.sample(smooth3, uv - h)[k]);
+    Particle drop = wake[id];
+    float3 p = drop.p.xyz, v = drop.v.xyz;
+    if (drop.p.w > 0.f) {
+        float dt = localRate(p, f) / 120.f;
+        if (dt == 0.f)
+            return;
+        float3 wind = float3(1.27f * f.weather.x, 0, .54f);
+        v += (wind - v) * min(.21f, dt * length(wind - v) * (.052f + .58f * drop.v.w));
+        v.y -= 9.81f * dt;
+        p += v * dt;
+        drop.p.w -= dt;
+        if (p.y < .014f)
+            drop.p.w = -1;
+        wake[id] = {float4(p, drop.p.w), float4(v, drop.v.w)};
+        return;
     }
-    div.write(half4(.5h * half(d)), i);
-    pressure.write(half4(0), i);
-}
-kernel void jacobi(texture3d<half> p [[texture(0)]], texture3d<half> div [[texture(1)]],
-                   texture3d<half, access::write> q [[texture(2)]], uint3 i [[thread_position_in_grid]]) {
-    uint3 hi = uint3(FIRE_X - 1, FIRE_Y - 1, FIRE_Z - 1);
-    half sum = 0;
-    for (uint k = 0; k < 3; k++) {
-        uint3 a = i, b = i;
-        a[k] = i[k] ? i[k] - 1 : 0;
-        b[k] = min(hi[k], i[k] + 1);
-        sum += p.read(a).x + p.read(b).x;
-    }
-    q.write(half4((sum - div.read(i).x) / 6.h), i);
-}
-kernel void projectFlow(constant Frame &f [[buffer(0)]], texture3d<half> predicted [[texture(0)]],
-                        texture3d<half> p [[texture(1)]],
-                        texture3d<half, access::write> velocity [[texture(2)]],
-                        uint3 i [[thread_position_in_grid]]) {
-    float3 uv = (float3(i) + .5f) / fireDim;
-    float rate = localRate(flameMin(f) + uv * fireSize, f);
-    half4 v = predicted.read(i);
-    if (rate > 0) {
-        for (uint k = 0; k < 3; k++) {
-            float3 h = 0;
-            h[k] = 1.f / fireDim[k];
-            v[k] -= half(.5f * rate) * (p.sample(smooth3, uv + h).r - p.sample(smooth3, uv - h).r);
-        }
-    }
-    velocity.write(v, i);
+    float speed = length(f.motion.xz);
+    if (speed < .31f)
+        return;
+    uint seed = scramble(id + uint(f.vessel.w * 120.f) * 109109u);
+    if (random01(seed) > .009f * saturate(.26f * speed))
+        return;
+    float along = random01(seed);
+    float side = (id & 1u) ? 1.f : -1.f;
+    float3x3 basis(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
+    float x = 1.08f + 3.36f * along;
+    float width = 1.86f * (1.f - .95f * powr((x + .09f) / 5.47f, 2.45f));
+    float3 r = basis * float3(x, 0, side * width);
+    p = f.vessel.xyz + r;
+    float chop = sin(f.vessel.w * 8.7f + along * 4.6f + side);
+    p.y = .102f + .051f * chop;
+    if (localRate(p, f) < .01f)
+        return;
+    float slam = saturate(.41f - .31f * (f.motion.y + cross(f.spin.xyz, r).y) + .21f * chop);
+    float drag = random01(seed);
+    float burst = (.44f + .24f * speed) * (.8f + .32f * f.weather.x) * (.51f + .76f * slam);
+    float air = random01(seed);
+    v = f.motion.xyz + basis * float3(-1.44f - 1.72f * air, burst * (1.03f + 3.74f * air * air),
+                                      side * burst * (1.38f + 2.84f * drag));
+    wake[id] = {float4(p, .7f + .54f * air), float4(v, drag * drag)};
 }
