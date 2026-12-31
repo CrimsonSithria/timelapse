@@ -72,6 +72,7 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
     deposit = compute(@"deposit");
     normalizeGrid = compute(@"normalizeGrid");
     advanceWater = compute(@"advanceWater");
+    aerate = compute(@"aerate");
     oceanClock = compute(@"oceanClock");
     seedFlame = compute(@"seedFlame");
     burn = compute(@"burn");
@@ -134,6 +135,25 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
             slot++;
         }
     }
+    NSString *models = [resources stringByAppendingPathComponent:@"models"];
+    mesh.load(models.fileSystemRepresentation);
+    auto loadMap = [&](NSString *name, BOOL srgb) {
+        NSURL *url = [NSURL fileURLWithPath:[models stringByAppendingPathComponent:name]];
+        NSDictionary *settings =
+            @{MTKTextureLoaderOptionSRGB : @(srgb),
+              MTKTextureLoaderOptionGenerateMipmaps : @YES};
+        require(slot < SURFACE_COUNT, @"Material slot overflow");
+        surfaces[slot] = [loader newTextureWithContentsOfURL:url options:settings error:&error];
+        require(surfaces[slot] != nil, name, error);
+        ++slot;
+    };
+    for (NSString *model in @[ @"coast_rocks_05", @"coastal_cliff_02", @"wooden_crate_02" ])
+        for (NSString *channel in @[ @"diff", @"nor_gl", @"arm" ])
+            loadMap([NSString stringWithFormat:@"%@_%@_2k.jpg", model, channel],
+                    [channel isEqualToString:@"diff"]);
+    for (NSString *label in @[ @"paint", @"engine", @"interior", @"seats", @"panel" ])
+        loadMap([NSString stringWithFormat:@"otter_%@.png", label], YES);
+    require(slot == SURFACE_COUNT, @"Material slots missing");
     drops = [dev newBufferWithLength:n * 2 * sizeof(F) options:MTLResourceStorageModePrivate];
     sums = [dev newBufferWithLength:WATER_X * WATER_Y * WATER_Z * 16 options:MTLResourceStorageModePrivate];
     require(drops && sums, @"Could not allocate particle buffers");
@@ -141,6 +161,7 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
     ages = texture(MTLPixelFormatR32Float, SEA_SIDE, SEA_SIDE);
     auto volume = [&](MTLPixelFormat fmt) { return texture(fmt, FIRE_X, FIRE_Y, FIRE_Z); };
     for (int i = 0; i < 2; i++) {
+        foam[i] = texture(MTLPixelFormatRG16Float, WATER_X, WATER_Y, WATER_Z);
         gas[i] = volume(MTLPixelFormatRGBA16Float);
         pressure[i] = volume(MTLPixelFormatR16Float);
     }
@@ -184,31 +205,45 @@ void MetalEngine::fireTick(Cmd cmd) {
 }
 void MetalEngine::simulate(Cmd cmd, int ticks) {
     if (needsSeed) {
-        pass = 0;
+        pass = foamPass = 0;
         dispatch(cmd, seedWater, {n, 1, 1}, {drops}, {});
         scatter(cmd);
         dispatch(cmd, seedFlame, fireGrid, {}, {gas[0], velocity});
         frame.count.y = 0;
+        dispatch(cmd, aerate, waterGrid, {}, {field, foam[1], foam[0]}, 0);
         dispatch(cmd, oceanClock, seaGrid, {}, {ages}, 0);
         needsSeed = false;
     }
     if (!frame.eye.w)
         return;
+    // Conservatively cull the gas volume only if its entire bounding sphere
+    // is outside the light cone. Independent ping-pong indices keep foam live.
+    V offset = frame.fire.xyz + V{0, 3.54f, 0} - frame.eye.xyz;
+    float z = dot(offset, frame.forward.xyz);
+    float edge = frame.forward.w;
+    bool heat = z >= -4.94f &&
+                simd_length(offset - z * frame.forward.xyz) * edge - z * sqrtf(1 - edge * edge) < 4.94f;
     frame.count.y = 1;
     for (int i = 0; i < ticks; i++) {
-        dispatch(cmd, advanceWater, {n, 1, 1}, {drops}, {field}, 1);
-        scatter(cmd);
+        dispatch(cmd, advanceWater, {n, 1, 1}, {drops, sums}, {field}, 2);
+        dispatch(cmd, normalizeGrid, waterGrid, {sums}, {field}, 1);
+        dispatch(cmd, aerate, waterGrid, {}, {field, foam[foamPass], foam[1 - foamPass]}, 0);
+        foamPass = 1 - foamPass;
         dispatch(cmd, oceanClock, seaGrid, {}, {ages}, 0);
-        fireTick(cmd);
+        if (heat)
+            fireTick(cmd);
     }
 }
 void MetalEngine::buildAS(Cmd cmd, const World &w) {
     mesh.build(w);
     size_t bytes = mesh.vertices.size() * sizeof(Vertex);
-    if (!triangles || triangles.length < bytes)
+    bool allocate = !triangles || triangles.length < bytes;
+    if (allocate)
         triangles = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     require(triangles != nil, @"No triangle buffer");
-    memcpy(triangles.contents, mesh.vertices.data(), bytes);
+    size_t first = allocate ? 0 : mesh.staticVertices;
+    memcpy(static_cast<Vertex *>(triangles.contents) + first, mesh.vertices.data() + first,
+           bytes - first * sizeof(Vertex));
     auto geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geo.vertexBuffer = triangles;
     geo.vertexStride = sizeof(Vertex);
@@ -217,16 +252,34 @@ void MetalEngine::buildAS(Cmd cmd, const World &w) {
     geo.opaque = YES;
     auto desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = @[ geo ];
-    desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    // Keep the high-quality trace layout across consecutive frames. Rebuild
+    // periodically to restore spatial coherence after the plane travels.
+    desc.usage = MTLAccelerationStructureUsageRefit;
     MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
-    if (!acceleration || acceleration.size < sizes.accelerationStructureSize)
+    if (!acceleration || acceleration.size < sizes.accelerationStructureSize) {
         acceleration = [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-    if (!scratch || scratch.length < sizes.buildScratchBufferSize)
-        scratch = [dev newBufferWithLength:sizes.buildScratchBufferSize
-                                   options:MTLResourceStorageModePrivate];
+        previousFaces = 0;
+    }
+    NSUInteger scratchBytes = std::max(sizes.buildScratchBufferSize, sizes.refitScratchBufferSize);
+    if (!scratch || scratch.length < scratchBytes)
+        scratch = [dev newBufferWithLength:scratchBytes options:MTLResourceStorageModePrivate];
     require(acceleration && scratch, @"Failed to allocate ray tracing acceleration structure");
     auto e = [cmd accelerationStructureCommandEncoder];
-    [e buildAccelerationStructure:acceleration descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+    if (!allocate && previousFaces == geo.triangleCount && refits < 60) {
+        [e refitAccelerationStructure:acceleration
+                           descriptor:desc
+                          destination:nil
+                        scratchBuffer:scratch
+                  scratchBufferOffset:0];
+        ++refits;
+    } else {
+        [e buildAccelerationStructure:acceleration
+                           descriptor:desc
+                        scratchBuffer:scratch
+                  scratchBufferOffset:0];
+        refits = 0;
+        previousFaces = geo.triangleCount;
+    }
     [e endEncoding];
 }
 void MetalEngine::draw(Cmd cmd, Tex target) {
@@ -240,7 +293,8 @@ void MetalEngine::draw(Cmd cmd, Tex target) {
     [e setTexture:gas[pass] atIndex:2];
     [e setTexture:ages atIndex:3];
     [e setTexture:hdr atIndex:4];
-    for (unsigned i = 0; i < 6; i++)
+    [e setTexture:foam[foamPass] atIndex:5 + SURFACE_COUNT];
+    for (unsigned i = 0; i < SURFACE_COUNT; i++)
         [e setTexture:surfaces[i] atIndex:5 + i];
     [e dispatchThreads:MTLSizeMake(target.width, target.height, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -266,12 +320,16 @@ double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDra
     if (needsSeed || !hdr || hdr.width != target.width || hdr.height != target.height)
         sampleIndex = 0;
     auto &b = w.beam;
+    auto axes = simd_matrix3x3(w.orientation());
     frame = {vec(b.eye, b.lit ? 1.f : 0.f),
              vec(b.forward, b.edge),
              vec(b.right, .51f),
              vec(b.up, float(target.width) / target.height),
              vec(fireBase, b.core),
              vec(w.plane, w.flight),
+             vec(axes.columns[0], 0),
+             vec(axes.columns[1], 0),
+             vec(axes.columns[2], 0),
              {n, 0, std::max(1u, n / 350000u), unsigned(target.height)}};
     if (!hdr || hdr.width != target.width || hdr.height != target.height)
         hdr = texture(MTLPixelFormatRGBA16Float, (int)target.width, (int)target.height);
@@ -289,6 +347,21 @@ double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDra
     waitFor(cmd);
     return (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
 }
+bool MetalEngine::gridMatchesRebuild() {
+    // Verification only. Compare all mass and momentum cells after motion
+    // with a fresh, independent scatter of the ten million current particles.
+    Cmd cmd = [queue commandBuffer];
+    Buf check = [dev newBufferWithLength:sums.length options:MTLResourceStorageModeShared];
+    Buf copy = [dev newBufferWithLength:sums.length options:MTLResourceStorageModeShared];
+    require(check && copy, @"Missing grid verification buffers");
+    auto blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:sums sourceOffset:0 toBuffer:copy destinationOffset:0 size:sums.length];
+    [blit fillBuffer:check range:NSMakeRange(0, sums.length) value:0];
+    [blit endEncoding];
+    dispatch(cmd, deposit, {n, 1, 1}, {drops, check}, {});
+    waitFor(cmd);
+    return !memcmp(check.contents, copy.contents, sums.length);
+}
 std::vector<F> MetalEngine::sampleDrops() {
     size_t size = std::min(size_t(n), size_t(32768)) * sizeof(F) * 2;
     Buf buf = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
@@ -301,24 +374,31 @@ std::vector<F> MetalEngine::sampleDrops() {
     return {ptr, ptr + size / sizeof(F)};
 }
 std::vector<uint16_t> MetalEngine::readGas() {
-    NSUInteger row = (FIRE_X * 8 + 255) & ~255u, image = row * FIRE_Y;
-    Buf buf = [dev newBufferWithLength:image * FIRE_Z options:MTLResourceStorageModeShared];
+    return readVolume(gas[pass], fireGrid, 4);
+}
+std::vector<uint16_t> MetalEngine::readFoam() {
+    return readVolume(foam[foamPass], waterGrid, 2);
+}
+std::vector<uint16_t> MetalEngine::readVolume(Tex texture, MTLSize size, unsigned channels) {
+    NSUInteger line = size.width * channels * sizeof(uint16_t);
+    NSUInteger row = (line + 255) & ~NSUInteger(255), image = row * size.height;
+    Buf buf = [dev newBufferWithLength:image * size.depth options:MTLResourceStorageModeShared];
     Cmd c = [queue commandBuffer];
     auto e = [c blitCommandEncoder];
-    [e copyFromTexture:gas[pass]
+    [e copyFromTexture:texture
                      sourceSlice:0
                      sourceLevel:0
                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                      sourceSize:fireGrid
+                      sourceSize:size
                         toBuffer:buf
                destinationOffset:0
           destinationBytesPerRow:row
         destinationBytesPerImage:image];
     [e endEncoding];
     waitFor(c);
-    std::vector<uint16_t> out(FIRE_X * FIRE_Y * FIRE_Z * 4);
-    for (size_t i = 0; i < FIRE_Y * FIRE_Z; i++)
-        memcpy(out.data() + i * FIRE_X * 4, (const char *)buf.contents + i * row, FIRE_X * 8);
+    std::vector<uint16_t> out(size.width * size.height * size.depth * channels);
+    for (size_t i = 0; i < size.height * size.depth; i++)
+        memcpy(out.data() + i * size.width * channels, (const char *)buf.contents + i * row, line);
     return out;
 }
 } // namespace tl

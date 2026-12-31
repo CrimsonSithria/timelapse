@@ -1,5 +1,6 @@
 #include "World.hpp"
-#include <random>
+#include <fstream>
+#include <stdexcept>
 
 namespace tl {
 namespace {
@@ -7,11 +8,57 @@ F paint(uint32_t hex, float type = 0) {
     auto linear = [](unsigned v) { return powf(float(v & 255) / 255, 2.2f); };
     return F{linear(hex >> 16), linear(hex >> 8), linear(hex), type};
 }
-const F orange = paint(0xff510e, 1), navy = paint(0x172a35, 1), glass = paint(0x132c36, 2),
-        white = paint(0xfff1d4, 1), iron = paint(0x495665, 1), steel = paint(0xbbc9c7, 1),
-        black = paint(0x171e22), gold = paint(0xffba28, 1), amber = paint(0xffb834, 4),
-        red = paint(0xea3417, 1), wood = paint(0x876147, 3), flame = paint(0xff6614, 4);
+const F orange = paint(0xff510e, 1), navy = paint(0x172a35, 1), white = paint(0xfff1d4, 1),
+        iron = paint(0x495665, 1), steel = paint(0xbbc9c7, 1), black = paint(0x171e22),
+        gold = paint(0xffba28, 1), amber = paint(0xffb834, 4), red = paint(0xea3417, 1),
+        wood = paint(0x876147, 3);
 const V X{1, 0, 0}, Y{0, 1, 0}, Z{0, 0, 1};
+// TLM1 stores the triangle list at the renderer's native granularity.
+// All source models are converted before shipping. No runtime network or Blender.
+struct Corner {
+    float x, y, z, nx, ny, nz, u, v;
+};
+struct Face {
+    uint32_t slot;
+    Corner points[3];
+};
+static_assert(sizeof(Face) == 100);
+std::vector<Vertex> readMesh(const std::string &path, unsigned first, unsigned last) {
+    std::ifstream stream(path, std::ios::binary);
+    char magic[4]{};
+    uint32_t count = 0;
+    stream.read(magic, 4);
+    stream.read(reinterpret_cast<char *>(&count), 4);
+    if (!stream || std::string(magic, 4) != "TLM1" || count == 0 || count > 500000)
+        throw std::runtime_error("Missing or invalid mesh: " + path);
+    std::vector<Vertex> model;
+    model.reserve(count * 3);
+    for (unsigned i = 0; i < count; i++) {
+        Face face{};
+        if (!stream.read(reinterpret_cast<char *>(&face), sizeof face) || face.slot < first ||
+            face.slot > last)
+            throw std::runtime_error("Invalid triangle in " + path);
+        // Representative bounce colors for indirect rays. Primary rays sample
+        // UV maps. Positions and smooth normals are in local object space.
+        F color = paint(face.slot == 12   ? 0x886244
+                        : face.slot == 13 ? 0xecad32
+                        : face.slot == 19 ? 0x152635
+                        : face.slot < 12  ? 0x776c60
+                                          : 0x343c43,
+                        float(face.slot));
+        if (face.slot == 20)
+            color = paint(0xff3011, 4);
+        if (face.slot == 21)
+            color = paint(0x27f48a, 4);
+        for (const auto &c : face.points) {
+            V p{c.x, c.y, c.z}, n{c.nx, c.ny, c.nz};
+            if (!std::isfinite(dot(p, p) + dot(n, n) + c.u + c.v) || dot(n, n) < .01f)
+                throw std::runtime_error("Invalid mesh coordinates in " + path);
+            model.push_back({vec(p, 1), vec(normalized(n), 0), color, F{c.u, c.v, c.x, 0}});
+        }
+    }
+    return model;
+}
 struct Builder {
     std::vector<Vertex> &buffer;
     V origin{0, 0, 0};
@@ -64,222 +111,26 @@ struct Builder {
             d = e;
         }
     }
-    struct Section {
-        float x, y, h, w;
-    };
-    // Join elliptical cross sections with smoothly interpolated normals. The
-    // tail, cowling and floats each have their own longitudinal profile.
-    void loft(V offset, std::initializer_list<Section> profile, F material, int sides = 32) {
-        const auto *rings = profile.begin();
-        int last = int(profile.size()) - 1;
-        auto at = [&](int i, float c, float s) {
-            auto a = rings[i];
-            return offset + V{a.x, a.y + a.h * c, a.w * s};
-        };
-        auto emit = [&](int i, int j) {
-            float theta = 2 * pi * j / sides, c = cosf(theta), s = sinf(theta);
-            auto a = rings[i];
-            V around = {0, -a.h * s, a.w * c};
-            V along = at(std::min(last, i + 1), c, s) - at(std::max(0, i - 1), c, s);
-            vertex(at(i, c, s), normalized(cross(around, along)), material);
-        };
-        for (int j = 0; j < sides; j++) {
-            for (int i = 0; i < last; i++) {
-                emit(i, j);
-                emit(i, j + 1);
-                emit(i + 1, j);
-                emit(i + 1, j);
-                emit(i, j + 1);
-                emit(i + 1, j + 1);
-            }
-            for (int i : {0, last}) {
-                float a = 2 * pi * j / sides, b = 2 * pi * (j + 1) / sides;
-                tri(at(i, 0, 0), at(i, cosf(a), sinf(a)), at(i, cosf(b), sinf(b)), material);
-            }
+    void place(const std::vector<Vertex> &src, V center, Q orientation, V scale) {
+        size_t start = buffer.size();
+        buffer.resize(start + src.size());
+        auto out = buffer.data() + start;
+        simd_float3x3 rot = simd_matrix3x3(orientation);
+        for (auto &v : src) {
+            V p = center + simd_mul(rot, scale * v.pos.xyz);
+            V n = normalized(simd_mul(rot, v.normal.xyz / scale));
+            *out++ = {vec(p, 1), vec(n, 0), v.material, v.local};
         }
     }
-    static V airfoil(float a, float z) {
-        float span = fabsf(z) / 6.74f;
-        float chord = (1.07f - .14f * span) * sqrtf(std::max(.0001f, 1 - sq(sat((span - .915f) / .085f))));
-        float c = cosf(a);
-        return {.22f - .14f * span + chord * c,
-                1.39f + .14f * span * span + chord * (.126f * sinf(a) * (1 + .61f * c) + .049f * (1 - c * c)),
-                z};
-    }
-    void wing(float sign) {
-        constexpr float stations[] = {0,     .85f,  2.5f,  4.12f, 4.58f, 5.1f, 5.38f,
-                                      5.84f, 6.15f, 6.34f, 6.5f,  6.62f, 6.7f, 6.74f};
-        for (unsigned j = 1; j < std::size(stations); j++) {
-            float near = stations[j - 1] * sign, far = stations[j] * sign;
-            F m = j == 5 || j == 7 ? white : j == 6 ? navy : orange;
-            for (int i = 0; i < 40; i++) {
-                float a = i * pi / 20, b = a + pi / 20;
-                quad(airfoil(a, near), airfoil(b, near), airfoil(b, far), airfoil(a, far), m);
-                if (j == std::size(stations) - 1)
-                    tri(V{.08f, 1.53f, far}, airfoil(a, far), airfoil(b, far), m);
-            }
-            if (j < 9)
-                tube(airfoil(3.96f, near), airfoil(3.96f, far), .011f, navy, -1, 6, false);
-        }
-    }
-    void aircraft(const World &w) {
-        origin = w.plane;
-        q = simd_mul(turn(w.bank, Y), simd_mul(turn(w.climb, Z), turn(w.roll, X)));
-        loft(V{0, 0, 0},
-             {{-4.85f, .41f, .04f, .04f},
-              {-4.72f, .41f, .18f, .13f},
-              {-4.1f, .38f, .27f, .21f},
-              {-2.36f, .19f, .55f, .49f},
-              {-1.21f, .06f, .75f, .735f},
-              {-.74f, .04f, .84f, .802f},
-              {.21f, .04f, .881f, .825f},
-              {1.23f, .038f, .838f, .793f},
-              {1.88f, .01f, .747f, .743f},
-              {2.24f, 0, .687f, .698f}},
-             paint(0xf35116, 7), 48);
-        loft(V{0, 0, 0}, {{2.15f, 0, .715f, .715f}, {2.26f, 0, .729f, .729f}, {2.34f, 0, .707f, .707f}},
-             navy);
-        loft(V{0, 0, 0},
-             {{2.32f, 0, .72f, .72f},
-              {2.52f, 0, .733f, .733f},
-              {2.79f, 0, .705f, .705f},
-              {2.9f, 0, .679f, .679f},
-              {2.946f, 0, .641f, .641f}},
-             orange, 48);
-        loft(V{0, 0, 0}, {{2.91f, 0, .683f, .683f}, {2.965f, 0, .653f, .653f}, {2.982f, 0, .61f, .61f}},
-             steel, 48);
-        tube(2.982f * X, 2.995f * X, .61f, black, -1, 48);
-        tube(3 * X, 3.235f * X, .178f, iron);
-        loft(V{0, 0, 0},
-             {{3.16f, 0, .222f, .222f},
-              {3.24f, 0, .232f, .232f},
-              {3.37f, 0, .199f, .199f},
-              {3.47f, 0, .145f, .145f},
-              {3.53f, 0, .079f, .079f},
-              {3.55f, 0, .013f, .013f}},
-             steel);
-        for (int i = 0; i < 3; i++) {
-            float ang = w.flight * 39 + 2 * pi * i / 3 + .17f;
-            V dir = cosf(ang) * Y + sinf(ang) * Z, wide = cross(X, dir);
-            tube(3.14f * X + .08f * dir, 3.14f * X + .34f * dir, .073f, iron);
-            auto blade = [&](float t, float s) {
-                float width = .058f + .076f * sinf(pi * t) - .052f * sq(sq(t));
-                return 3.147f * X + dir * (.22f + 1.44f * t) + wide * (s * width + .13f * t * t) +
-                       X * (s * width * (.48f - .42f * t));
-            };
-            for (int j = 0; j < 24; j++) {
-                float t = j / 24.f, u = (j + 1) / 24.f;
-                quad(blade(t, -1), blade(u, -1), blade(u, 1), blade(t, 1),
-                     j >= 21   ? gold
-                     : j == 20 ? white
-                               : black);
-            }
-        }
-        for (int i = 0; i < 16; i++) {
-            float a = i * pi / 8;
-            V spoke = cosf(a) * Y + sinf(a) * Z;
-            tube(3.013f * X + .28f * spoke, 3.013f * X + .531f * spoke, .04f, iron, .066f, 8);
-            for (int k = 0; k < 5; k++) {
-                V fin = 3.016f * X + (.35f + .035f * k) * spoke;
-                tube(fin, fin + .011f * spoke, .067f, steel, -1, 8, false);
-            }
-            tube(2.983f * X + .59f * spoke, 3.032f * X + .59f * spoke, .021f, steel, -1, 6);
-        }
-        box(V{1.15f, .743f, 0}, V{.131f, .128f, .61f}, black);
-        for (float z : {-.34f, .34f}) {
-            box(V{.17f, .921f, z}, V{.076f, .251f, .205f}, paint(0x48362d));
-            box(V{.17f, 1.145f, z}, V{.083f, .087f, .147f}, black);
-            tube(V{.72f, .77f, z}, V{.68f, .97f, z}, .033f, iron);
-            tube(V{.68f, .97f, z - .11f}, V{.68f, .97f, z + .11f}, .025f, black);
-        }
-        quad(V{-1.02f, .47f, -.72f}, V{-1.02f, .47f, .72f}, V{-.97f, 1.29f, .62f}, V{-.97f, 1.29f, -.62f},
-             glass);
-        box(V{.117f, 1.245f, 0}, V{1.154f, .069f, .69f}, orange);
-        tube(V{1.28f, 1.27f, -.61f}, V{1.28f, 1.27f, .61f}, .051f, navy);
-        for (float s : {1.f, -1.f}) {
-            V side = Z * s;
-            for (int i = 0; i < 3; i++) {
-                float x = -1.01f + .75f * i;
-                V f = V{x, .41f, .751f * s}, t = V{x + .04f, 1.29f, .646f * s};
-                V g = f + .755f * X, h = t + .755f * X;
-                quad(f, g, h, t, glass);
-                tube(f, g, .05f, orange);
-                tube(t, h, .04f, navy);
-                tube(f + .04f * Y, g + .04f * Y, .014f, black);
-                tube(f, t, .033f, navy);
-                if (i == 2) {
-                    tube(g, h, .037f, orange);
-                    quad(g, V{1.94f, .41f, 0}, V{1.29f, 1.3f, 0}, h, glass);
-                    tube(g, V{1.94f, .41f, 0}, .043f, black);
-                    tube(h, V{1.29f, 1.3f, 0}, .036f, orange);
-                    tube(g + .037f * Y, V{1.52f, .69f, s * .24f}, .014f, black);
-                    tube(V{1.94f, .41f, 0}, V{1.29f, 1.31f, 0}, .04f, orange);
-                }
-            }
-            for (float x : {-.26f, 1.23f}) {
-                V top = V{x, .405f, s * .739f}, jamb = V{x, 0, s * .815f}, bottom = V{x, -.46f, s * .658f};
-                tube(top, jamb, .012f, navy, -1, 6);
-                tube(jamb, bottom, .012f, navy, -1, 6);
-                tube(jamb + .019f * side, jamb + .019f * side - .09f * Y, .022f, iron);
-            }
-            tube(V{-.26f, -.46f, s * .658f}, V{1.23f, -.46f, s * .658f}, .013f, navy);
-            tube(V{-.28f, -.64f, s * 1.01f}, V{1.1f, -.64f, s * 1.01f}, .039f, steel);
-            for (int i = 0; i < 5; i++)
-                box(V{1.61f + .095f * i, -.22f, (.768f - i * .016f) * s}, V{.022f, .09f, .021f}, black);
-            box(V{-.087f, .255f, s * .807f}, V{.133f, .021f, .03f}, steel);
-            tube(V{1.92f, -.42f, s * .54f}, V{1.48f, -.89f, s * .63f}, .103f, iron);
-            for (int i = 0; i < 8; i++) {
-                float z = s * (1.2f + .7f * i);
-                for (int k = 0; k < 13; k++) {
-                    float a = pi + pi * k / 13;
-                    tube(airfoil(a, z), airfoil(a + pi / 13, z), .006f, iron, -1, 5, false);
-                }
-                box(airfoil(3.96f, z), V{.097f, .024f, .024f}, iron);
-            }
-            tube(airfoil(0, s * 2.8f), airfoil(0, s * 2.8f) + .055f * X, .068f, paint(0xffefa3, 4));
-            V foot = side * 1.33f - 1.7f * Y;
-            loft(foot,
-                 {{-2.82f, .14f, .039f, .041f},
-                  {-2.36f, .084f, .129f, .121f},
-                  {-1.53f, .028f, .224f, .226f},
-                  {-.84f, 0, .291f, .29f},
-                  {0, 0, .32f, .322f},
-                  {1.23f, .015f, .321f, .32f},
-                  {1.75f, .046f, .302f, .289f},
-                  {2.19f, .092f, .269f, .237f},
-                  {2.55f, .162f, .208f, .158f},
-                  {2.79f, .242f, .124f, .077f},
-                  {2.91f, .315f, .04f, .022f}},
-                 paint(0xf3ebd8, 8));
-            for (float k : {-1.f, 1.f}) {
-                tube(foot - .86f * X + .29f * k * Z, foot + 1.4f * X + .31f * k * Z, .016f, iron);
-                tube(foot + 1.4f * X + .31f * k * Z, foot + 2.55f * X + .16f * k * Z + .162f * Y, .016f,
-                     iron);
-            }
-            for (float x : {-.82f, .07f, .96f, 1.68f})
-                tube(foot + x * X + .29f * Y, foot + x * X + .33f * Y, .077f, iron);
-            for (float x : {-.91f, 1.24f}) {
-                tube(x * X - .33f * Y + .54f * side, foot + x * X, .075f, iron);
-                tube(x * X - 1.62f * Y, foot + x * X, .056f, steel);
-                tube(x * X - .32f * Y + .69f * side, x * .45f * X + 1.38f * Y + 4.27f * side, .056f,
-                     x < 0 ? navy : white);
-            }
-            tube(-.91f * X - .41f * Y + .61f * side, foot + 1.24f * X, .033f, iron);
-            wing(s);
-            tube(V{.08f, 1.53f, s * 6.7f}, V{.08f, 1.53f, s * 6.78f}, .046f,
-                 s > 0 ? flame : paint(0x4fffc1, 4));
-            box(V{-4.02f, .52f, s * 1.1f}, V{.55f, .05f, 1.1f}, orange);
-            quad(V{-4.59f, .4f, s * .09f}, V{-4.99f, 2.4f, s * .09f}, V{-4.14f, 2.39f, s * .09f},
-                 V{-3.14f, .4f, s * .09f}, orange);
-            quad(V{-4.86f, 1.76f, s * .094f}, V{-4.9f, 1.98f, s * .094f}, V{-3.94f, 1.98f, s * .094f},
-                 V{-3.82f, 1.76f, s * .094f}, white);
-            tube(V{-4.49f, .61f, s * .091f}, V{-4.8f, 2.39f, s * .091f}, .011f, navy);
-        }
-        tube(V{-4.65f, 2.4f, 0}, V{-4.65f, 2.49f, 0}, .063f, flame);
-        tube(V{-4.7f, 2.41f, 0}, V{-1.37f, 1.22f, 0}, .009f, navy);
-        tube(V{-1.37f, 1.22f, 0}, V{-1.33f, .61f, 0}, .03f, navy);
-        q = turn(0, X);
-        origin = V{0, 0, 0};
+    void aircraft(const World &w, const Geometry &assets) {
+        Q rotation = w.orientation();
+        V scale{.88f, .88f, .88f};
+        V center = w.plane + simd_act(rotation, scale * V{-1.91f, .30f, 0});
+        place(assets.otter, center, rotation, scale);
+        Q spin = turn(39.f * w.flight, X);
+        V shaft{6.05f, -.300f, 0};
+        V pivot = center + simd_act(rotation, scale * (shaft - simd_act(spin, shaft)));
+        place(assets.propeller, pivot, simd_mul(rotation, spin), scale);
     }
     void crane(V load) {
         V base{load.x, 0, load.z - 8};
@@ -310,7 +161,7 @@ struct Builder {
         for (float s : {-1.f, 1.f})
             tube(load + V{0, .26f, 1.61f}, load + V{s * .35f, -.14f, 1.61f}, .092f, black);
     }
-    void harbor(const World &w) {
+    void harbor(const World &w, const Geometry &assets) {
         for (int j = 0; j < 22; j++)
             box(V{0, .75f, .32f + j * .4f}, V{3.28f, .11f, .193f}, wood);
         for (float x : {-3.17f, 3.17f}) {
@@ -346,25 +197,7 @@ struct Builder {
                 tri(mid + .051f * side, mid - .051f * side, tip, m);
             }
         }
-        std::mt19937 rng(502);
-        auto rand = [&]() { return float(rng() % 10000) * .0001f; };
         V cape{-46, 0, -64};
-        for (int j = 0; j < 69; j++) {
-            float x = rand() * 31 - 15.5f;
-            V p = cape + V{x, -2, rand() * 16 - 8};
-            tube(p, p + V{rand() * 3, 6 + rand() * 5 - fabsf(x) * .31f, rand() * 2}, rand() * 4 + 2,
-                 paint(j % 2 ? 0x3b4850 : 0x29343b), 1 + rand() * 2, 6);
-        }
-        for (int i = 0; i < 90; i++) {
-            float x = rand() * 33.f - 17.f;
-            float z = rand() * 9.f - 9.f;
-            V p = cape + V{x, 5.f - .12f * fabsf(x), z};
-            float size = 1.4f + 2.f * rand();
-            for (int j = 0; j < 4; j++) {
-                V a = p + size * Y * (j * .4f);
-                tube(a, a + size * Y, (.43f - .068f * j) * size, paint(0x173733), .021f, 7, false);
-            }
-        }
         for (int i = 0; i < 5; i++)
             tube(cape + Y * (7 + 3.23f * i), cape + Y * (10.23f + 3.23f * i), 2.44f - .2f * i,
                  i % 2 ? red : white, 2.24f - .2f * i, 28);
@@ -414,22 +247,18 @@ struct Builder {
             }
         }
         for (auto &b : w.debris) {
+            if (b.halfSize.y > .2f) {
+                Q rot = simd_mul(b.q, turn(pi * .5f, Y));
+                V scale{1.35f, 1.35f, 1.35f};
+                place(assets.crate, b.p - simd_act(rot, V{0, .22f * scale.y, 0}), rot, scale);
+                continue;
+            }
             origin = b.p;
             q = b.q;
             box(V{0, 0, 0}, b.halfSize, wood);
-            for (float s : {1.f, -1.f}) {
+            for (float s : {1.f, -1.f})
                 box(X * (b.halfSize.x * .74f * s), V{.038f, b.halfSize.y + .012f, b.halfSize.z + .012f},
                     iron);
-                if (b.halfSize.y > .2f) {
-                    for (float k : {1.f, -1.f}) {
-                        box(V{0, k * .37f, s * .44f}, V{.445f, .047f, .036f}, wood);
-                        box(V{.407f * k, 0, s * .436f}, V{.04f, .405f, .03f}, wood);
-                    }
-                    for (int j = 0; j < 4; j++)
-                        box(V{0, -.3f + j * .2f, .442f * s}, V{.362f, .097f, .013f}, wood);
-                    tube(V{-.36f, -.35f, s * .456f}, V{.36f, .35f, s * .456f}, .051f, wood, -1, 4);
-                }
-            }
         }
         origin = V{0, 0, 0};
         q = turn(0, X);
@@ -472,11 +301,31 @@ struct Builder {
     }
 };
 } // namespace
-void Geometry::build(const World &w) {
+void Geometry::load(const std::string &resources) {
     vertices.clear();
+    otter.clear();
+    propeller.clear();
+    auto cliff = readMesh(resources + "/coastal_cliff_02.tlm", 11, 11);
+    auto rocks = readMesh(resources + "/coast_rocks_05.tlm", 10, 10);
+    crate = readMesh(resources + "/wooden_crate_02.tlm", 12, 12);
+    for (auto &v : readMesh(resources + "/otter.tlm", 13, 21))
+        (v.material.w == 14 ? propeller : otter).push_back(v);
+    if (propeller.empty() || otter.empty())
+        throw std::runtime_error("Incomplete Otter model");
+    vertices.reserve(850000);
     Builder b{vertices};
-    b.aircraft(w);
-    b.harbor(w);
+    b.place(cliff, V{-46, -1.5f, -64}, turn(.43f, Y), V{1.9f, 1.34f, 2.1f});
+    b.place(cliff, V{56, -4.8f, -45}, turn(-.92f, Y), V{2.f, 1.5f, 1.95f});
+    b.place(rocks, V{-5.91f, -.35f, -6.9f}, turn(.61f, Y), V{1.38f, 1.59f, 1.38f});
+    b.place(rocks, V{7.62f, -.25f, -7.48f}, turn(-1.62f, Y), V{1.14f, 1.38f, 1.14f});
+    b.place(rocks, V{-7.6f, -.47f, 8.4f}, turn(1.81f, Y), V{1.67f, 2.f, 1.67f});
+    staticVertices = vertices.size();
+}
+void Geometry::build(const World &w) {
+    vertices.resize(staticVertices);
+    Builder b{vertices};
+    b.aircraft(w, *this);
+    b.harbor(w, *this);
     b.flashlight(w.beam);
 }
 } // namespace tl

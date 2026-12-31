@@ -5,6 +5,7 @@ using namespace raytracing;
 
 struct Frame {
     float4 eye, forward, right, up, fire, plane;
+    float4 longitudinal, vertical, lateral;
     uint4 count;
 };
 struct Particle {
@@ -82,49 +83,85 @@ kernel void seedWater(device Particle *drops [[buffer(0)]], uint id [[thread_pos
         float x = -17.9f + 21.8f * u;
         // Cross sections roll forward through the lip. The angle, thickness
         // and point of collapse vary along the crest.
-        float swell = 1 - smoothstep(-5.6f, 4.14f, x);
+        float swell = smoothstep(-18.f, -12.7f, x) * (1 - smoothstep(-4.18f, 4.03f, x));
         float wind = fractal(float3(.52f * x, 1.3f, 7.2f)) - .5f;
-        float height = .135f + swell * (10.66f + .78f * sin(.36f * x - 2.8f) + 1.8f * wind);
+        float height = .135f + swell * (10.92f + .78f * sin(.36f * x - 2.8f) + 1.8f * wind);
         float jet = k < .055f ? j * j : 0.f;
         if (jet > 0)
             t = .84f + .16f * t;
-        float theta = t * (3.69f + .36f * sin(.48f * x) + .85f * wind);
+        float theta = t * (4.14f + .42f * sin(.48f * x) + .85f * wind);
         float grit = fractal(float3(.87f * x, 3.f * t, .2f)) - .5f;
         float width = (v - .5f) * (1.96f - 1.62f * t) * (.11f + .89f * swell);
-        float along = (3.95f + width) * sin(theta) * swell;
+        float along = (3.86f + width) * sin(theta) * swell;
         float lift = .5f * height * (1 - cos(theta));
         float tumble = (.25f + 1.68f * t * t) * grit;
-        float feather = jet * (1.24f + 1.5f * random01(s));
-        pos = float3(x - .54f * along + feather * .62f + tumble,
-                     lift - .12f + width * cos(theta) * .61f + tumble + feather * (1.39f - .53f * feather),
-                     -14.6f - .92f * along - .13f * x + width * .43f + tumble + .38f * wind + feather);
+        float feather = jet * (.57f + 2.13f * random01(s)) * (.98f + .97f * grit);
+        float spill = smoothstep(.25f, 1.f, t) * swell;
+        float hook = spill * (3.67f + 1.79f * wind);
+        float ribbon = fractal(float3(3.2f * x, t * 5.7f, tumble)) - .5f;
+        pos = float3(x - .64f * along + hook + feather * .73f + tumble + ribbon * spill,
+                     lift - .12f + width * cos(theta) * .61f + tumble + feather * (1.36f - .69f * feather) +
+                         .56f * spill * ribbon,
+                     -14.65f - .94f * along - .13f * x + width * .43f + tumble + .38f * wind + feather +
+                         spill * ribbon);
         vel = float3(.9f + t * 2.6f, 1.55f + 4.17f * sin(theta) - feather, 1.1f + t * 4.f);
     } else {
         // A fan of spray rises off each pontoon, with thinner, faster jets at the edge.
         float r = random01(s), side = u < .5f ? -1.f : 1.f;
         float x = -3.7f + 4.9f * v;
-        float power = .38f + 1.03f * (1 - v) + .31f * sin(18 * v);
-        float plume = t * t * (.85f + 1.98f * r) * power;
+        float jet = fractal(float3(13.f * v, 4.6f * r, 1.7f * side));
+        float power = (.48f + 1.51f * (1 - v) + .4f * sin(18 * v)) * (.34f + 1.25f * jet);
+        float plume = t * t * (.67f + 1.71f * r) * power;
         float spread = .88f + r * r * 2.2f + .31f * plume;
-        pos = float3(x - side * .59f * spread + .51f * sin(j * 14), .026f + plume,
+        pos = float3(x - side * .59f * spread + .31f * sin(j * 14) - .33f * plume, .026f + plume,
                      -10.66f + x * .73f + side * .85f * spread + .49f * cos(j * 14));
         vel = float3((v - .5f) * 4.f, j * 8.f - 2.f, side * (.35f + t * 2.7f));
+        if (k > .891f) {
+            // Curved fans peel off the two pontoon steps. Each filament
+            // starts at a slightly different speed, height and tangent.
+            float3 longitudinal = float3(.719f, 0, .695f);
+            float3 outward = side * float3(-.695f, 0, .719f);
+            float comb = fractal(float3(25.f * v, side, 3.77f));
+            float fan = smoothstep(0.f, .18f, v) * (1 - smoothstep(.36f, 1.f, v));
+            float jetHeight = (.25f + fan * (1.3f + 1.74f * comb)) * (.81f + .45f * r);
+            float h = jetHeight * sin(t * 1.56f);
+            float width = (1.35f + .64f * t * t + (j - .5f) * (.102f + .6f * t));
+            pos = float3(.25f, .036f + h, -10.5f) + longitudinal * (-3.52f + 5.94f * v - 1.1f * t * t) +
+                  outward * width;
+            vel = outward * (1.2f + t) + longitudinal * (-1.7f) + float3(0, 5.8f - 5.f * t, 0);
+        }
     }
     drops[id] = {float4(pos, k), float4(vel, 0)};
+}
+// The integer grid is persistent. Apply only the difference in cell mass
+// and quantized momentum for each advancing particle. This is equivalent to
+// rebuilding the grid, without visiting frozen particles for a second pass.
+int gridAddress(float3 p) {
+    int3 i = int3(floor((p - waterMin) / cellWidth));
+    if (any(i < 0) || any(i >= int3(waterDim)))
+        return -1;
+    return (i.z * WATER_Y + i.y) * WATER_X + i.x;
+}
+int3 momentum(float3 v) {
+    return int3(clamp(v, -30.f, 30.f) * 256.f);
+}
+void addToCell(device GridCell *cells, int id, int count, int3 v) {
+    if (id < 0)
+        return;
+    device GridCell &c = cells[id];
+    if (count)
+        atomic_fetch_add_explicit(&c.n, count, memory_order_relaxed);
+    if (v.x)
+        atomic_fetch_add_explicit(&c.x, v.x, memory_order_relaxed);
+    if (v.y)
+        atomic_fetch_add_explicit(&c.y, v.y, memory_order_relaxed);
+    if (v.z)
+        atomic_fetch_add_explicit(&c.z, v.z, memory_order_relaxed);
 }
 kernel void deposit(device const Particle *drops [[buffer(0)]], device GridCell *cells [[buffer(1)]],
                     uint id [[thread_position_in_grid]]) {
     Particle p = drops[id];
-    int3 i = int3(floor((p.p.xyz - waterMin) / cellWidth));
-    if (any(i < 0) || any(i >= int3(waterDim)))
-        return;
-    uint address = (i.z * WATER_Y + i.y) * WATER_X + i.x;
-    device GridCell &c = cells[address];
-    int3 v = int3(clamp(p.v.xyz, -30.f, 30.f) * 256);
-    atomic_fetch_add_explicit(&c.n, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&c.x, v.x, memory_order_relaxed);
-    atomic_fetch_add_explicit(&c.y, v.y, memory_order_relaxed);
-    atomic_fetch_add_explicit(&c.z, v.z, memory_order_relaxed);
+    addToCell(cells, gridAddress(p.p.xyz), 1, momentum(p.v.xyz));
 }
 kernel void normalizeGrid(device const int4 *sums [[buffer(0)]], constant Frame &f [[buffer(1)]],
                           texture3d<half, access::write> field [[texture(0)]],
@@ -143,8 +180,9 @@ kernel void normalizeGrid(device const int4 *sums [[buffer(0)]], constant Frame 
 }
 // Weakly compressible particle-in-cell pressure and velocity exchange. Each particle
 // retains its own velocity, even where several particles share a frozen grid cell.
-kernel void advanceWater(device Particle *drops [[buffer(0)]], constant Frame &f [[buffer(1)]],
-                         texture3d<half> field [[texture(0)]], uint id [[thread_position_in_grid]]) {
+kernel void advanceWater(device Particle *drops [[buffer(0)]], device GridCell *cells [[buffer(1)]],
+                         constant Frame &f [[buffer(2)]], texture3d<half> field [[texture(0)]],
+                         uint id [[thread_position_in_grid]]) {
     Particle a = drops[id];
     float3 p = a.p.xyz, v = a.v.xyz;
     float dt = localRate(p, f) * (1.f / 120.f);
@@ -164,20 +202,74 @@ kernel void advanceWater(device Particle *drops [[buffer(0)]], constant Frame &f
     v += dt * (clamp(pressure, -51.f, 51.f) + visc + float3(0, -9.81f, 0));
     v = clamp(v, -25.f, 25.f);
     p += v * dt;
-    float surface = swell(p.xz, a.v.w).x;
+    float surface = p.y < .19f ? swell(p.xz, a.v.w).x : 0.f;
     if (p.y < surface) {
         p.y = surface + .001f;
         v.y = abs(v.y) * .19f;
         v.xz *= exp(-2.75f * dt);
     }
-    float3 toPlane = p - f.plane.xyz;
-    float len = length(toPlane);
-    if (len < .83f && len > .001f) {
-        float3 n = toPlane / len;
-        p = f.plane.xyz + .83f * n;
-        v -= 1.3f * min(0.f, dot(v, n)) * n;
+    // Oriented capsule colliders follow the fuselage and the two floats.
+    float3 rel = p - f.plane.xyz;
+    if (dot(rel, rel) < 42.f) {
+        float3 axis = f.longitudinal.xyz;
+        float x = dot(rel, axis);
+        float3 delta = rel - clamp(x, -2.3f, 3.23f) * axis;
+        float radius = .72f;
+        if (dot(rel, f.vertical.xyz) < -.79f) {
+            float side = dot(rel, f.lateral.xyz) < 0 ? -1.f : 1.f;
+            delta =
+                rel - clamp(x, -4.63f, 3.56f) * axis + 1.38f * f.vertical.xyz - side * 1.52f * f.lateral.xyz;
+            radius = .323f;
+        }
+        float r = length(delta);
+        if (r < radius && r > .0001f) {
+            float3 normal = delta / r;
+            p += normal * (radius - r);
+            v -= 1.37f * min(0.f, dot(v, normal)) * normal;
+        }
+    }
+    int origin = gridAddress(a.p.xyz), target = gridAddress(p);
+    if (origin == target)
+        addToCell(cells, origin, 0, momentum(v) - momentum(a.v.xyz));
+    else {
+        addToCell(cells, origin, -1, -momentum(a.v.xyz));
+        addToCell(cells, target, 1, momentum(v));
     }
     drops[id] = {float4(p, a.p.w), float4(v, a.v.w + dt)};
+}
+// Surface aeration is a transported scalar, independent of the visual noise.
+// Entrained air builds in shearing jets, decays in calmer water and freezes
+// exactly beyond the beam. The second channel is local time for foam filaments.
+kernel void aerate(constant Frame &f [[buffer(0)]], texture3d<half> field [[texture(0)]],
+                   texture3d<half> prev [[texture(1)]], texture3d<half, access::write> next [[texture(2)]],
+                   uint3 i [[thread_position_in_grid]]) {
+    float3 uv = (float3(i) + .5f) / waterDim;
+    float3 p = waterMin + waterBox * uv;
+    bool seed = f.count.y == 0;
+    float dt = localRate(p, f) / 120.f;
+    if (!seed && dt == 0) {
+        next.write(prev.read(i), i);
+        return;
+    }
+    float4 cell = float4(field.read(i));
+    float2 history = seed ? float2(0) : float2(prev.sample(border3, uv - cell.xyz * dt / waterBox).xy);
+    float foam = 0.f;
+    if (cell.w > .004f) {
+        float3 h = 1.f / waterDim;
+        float3 dx = float3(field.sample(border3, uv + float3(h.x, 0, 0)).xyz -
+                           field.sample(border3, uv - float3(h.x, 0, 0)).xyz);
+        float3 dy = float3(field.sample(border3, uv + float3(0, h.y, 0)).xyz -
+                           field.sample(border3, uv - float3(0, h.y, 0)).xyz);
+        float3 dz = float3(field.sample(border3, uv + float3(0, 0, h.z)).xyz -
+                           field.sample(border3, uv - float3(0, 0, h.z)).xyz);
+        float vortex = length(float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x)) / (2 * cellWidth);
+        float edge = smoothstep(.009f, .143f, cell.w) * (1.f - smoothstep(.36f, 1.75f, cell.w));
+        float crest = smoothstep(4.1f, 10.1f, p.y);
+        float impact = saturate(-cell.y * .23f) * (1 - smoothstep(.15f, 1.35f, p.y));
+        foam = saturate(edge * (.4f + crest * .93f) * smoothstep(.84f, 12.f, vortex) + impact + .22f * crest);
+    }
+    float amount = seed ? foam : mix(history.x * exp(-dt * .84f), 1.f, 1.f - exp(-foam * dt * 4.8f));
+    next.write(half4(amount, seed ? 0.f : history.y + dt, 0, 0), i);
 }
 kernel void oceanClock(texture2d<float, access::read_write> ages [[texture(0)]],
                        constant Frame &f [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {

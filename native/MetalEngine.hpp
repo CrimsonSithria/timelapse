@@ -13,20 +13,23 @@ class MetalEngine {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
-    Pipeline seedWater, deposit, normalizeGrid, advanceWater, oceanClock;
+    Pipeline seedWater, deposit, normalizeGrid, advanceWater, aerate, oceanClock;
     Pipeline seedFlame, burn, divergence, jacobi, projectFlow, traceScene;
     id<MTLRenderPipelineState> tone, spray;
     id<MTLAccelerationStructure> acceleration = nil;
     Buf drops, sums, triangles, scratch;
-    Tex surfaces[6];
-    Tex field, ages, env, hdr, gas[2], velocity, flow, div, pressure[2];
+    Tex surfaces[SURFACE_COUNT];
+    Tex field, ages, env, hdr, foam[2], gas[2], velocity, flow, div, pressure[2];
     Geometry mesh;
     static constexpr unsigned n = WATER_PARTICLES;
-    unsigned pass = 0;
+    unsigned pass = 0, foamPass = 0;
+    size_t previousFaces = 0;
+    unsigned refits = 0;
     bool needsSeed = true;
     Frame frame{};
     Tex texture(MTLPixelFormat format, int w, int h, int depth = 1);
     void scatter(Cmd cmd);
+    std::vector<uint16_t> readVolume(Tex volume, MTLSize size, unsigned channels);
     void fireTick(Cmd cmd);
     void buildAS(Cmd cmd, const World &world);
     void simulate(Cmd cmd, int ticks);
@@ -36,13 +39,18 @@ class MetalEngine {
 
   public:
     MetalEngine(id<MTLDevice> device, NSString *resources);
-    void reset() { needsSeed = true; }
+    void reset() {
+        needsSeed = true;
+        previousFaces = 0;
+    }
     double render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable = nil,
                   unsigned sampleIndex = 0);
     unsigned count() const { return n; }
     size_t triangleCount() const { return mesh.vertices.size() / 3; }
+    bool gridMatchesRebuild();
     std::vector<F> sampleDrops();
     std::vector<uint16_t> readGas();
+    std::vector<uint16_t> readFoam();
     Tex offscreen(int width, int height);
 };
 } // namespace tl

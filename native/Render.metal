@@ -53,6 +53,7 @@ struct Hit {
     float3 n;
     float4 mat;
     float3 model;
+    uint start;
 };
 Hit closest(primitive_acceleration_structure scene, device const Vertex *vs, float3 o, float3 d,
             float limit) {
@@ -60,13 +61,13 @@ Hit closest(primitive_acceleration_structure scene, device const Vertex *vs, flo
     query.assume_geometry_type(geometry_type::triangle);
     auto h = query.intersect(ray(o, d, .013f, limit), scene);
     if (h.type != intersection_type::triangle)
-        return {limit, float3(0), float4(0, 0, 0, -1), float3(0)};
+        return {limit, float3(0), float4(0, 0, 0, -1), float3(0), 0};
     uint i = h.primitive_id * 3;
     float2 uv = h.triangle_barycentric_coord;
     float3 n = normalize(vs[i].normal.xyz * (1 - uv.x - uv.y) + vs[i + 1].normal.xyz * uv.x +
                          vs[i + 2].normal.xyz * uv.y);
     return {h.distance, dot(n, d) > 0 ? -n : n, vs[i].material,
-            vs[i].local.xyz * (1 - uv.x - uv.y) + vs[i + 1].local.xyz * uv.x + vs[i + 2].local.xyz * uv.y};
+            vs[i].local.xyz * (1 - uv.x - uv.y) + vs[i + 1].local.xyz * uv.x + vs[i + 2].local.xyz * uv.y, i};
 }
 bool shadow(primitive_acceleration_structure scene, float3 origin, float3 dir, float distance) {
     intersector<triangle_data> query;
@@ -75,13 +76,28 @@ bool shadow(primitive_acceleration_structure scene, float3 origin, float3 dir, f
     auto h = query.intersect(ray(origin, dir, .018f, distance), scene);
     return h.type == intersection_type::triangle;
 }
+// Sample the same base-color maps on secondary rays as on the camera ray.
+// The small roughness footprint suppresses shimmer in distant water reflections.
+using SurfaceMaps = array<texture2d<float>, SURFACE_COUNT>;
 float3 reflected(primitive_acceleration_structure scene, device const Vertex *v, float3 origin, float3 dir,
-                 texture2d<float> env, float lod = 0) {
+                 texture2d<float> env, SurfaceMaps maps, float lod = 0) {
     Hit h = closest(scene, v, origin, dir, 110.f);
     if (h.mat.w < 0)
         return worldLight(dir, env, lod);
     if (h.mat.w == 4.f)
         return h.mat.rgb * 5.f;
+    int k = int(h.mat.w);
+    if (k >= 10 && k <= 18) {
+        constexpr sampler reflectedMap(coord::normalized, address::repeat, filter::linear,
+                                       mip_filter::linear);
+        int tex = k < 13 ? 6 + 3 * (k - 10) : k < 15 ? 15 : k + 1;
+        float3 painted = maps[tex].sample(reflectedMap, h.model.xy, level(max(lod, 2.f))).rgb;
+        if (k == 13)
+            painted *=
+                mix(float3(1), float3(.988, .196, .086),
+                    smoothstep(.026f, .17f, painted.g - painted.b) * smoothstep(.21f, .59f, painted.r));
+        h.mat.rgb = painted;
+    }
     return h.mat.rgb *
            (float3(.17, .23, .28) * (.74f + .43f * h.n.y) + sunlight * 1.8f * saturate(dot(sunDir, h.n)));
 }
@@ -94,6 +110,8 @@ float3 fireRay(float3 o, float3 d, float limit, texture3d<half> gas, constant Fr
     for (float t = range.x + .03f; t < end && transmit > .016f; t += .064f) {
         float3 p = (o + t * d - lo) / fireSize;
         float4 g = float4(gas.sample(border3, p));
+        if (g.x + g.y + g.z < .0005f)
+            continue;
         float fade = saturate(16.f * min(min(p.x, 1 - p.x), min(p.z, 1 - p.z))) * saturate((1 - p.y) * 7);
         float3 drift = p * fireSize - float3(.29f, 2.8f, 0) * g.a;
         float curl = fractal(drift * float3(2.8, 1.6, 2.8));
@@ -120,11 +138,11 @@ float3 fireRay(float3 o, float3 d, float limit, texture3d<half> gas, constant Fr
 }
 float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_acceleration_structure scene,
               device const Vertex *vs, texture2d<float> env, texture3d<half> field, texture3d<half> flame,
-              constant Frame &f) {
+              SurfaceMaps maps, constant Frame &f) {
     n = dot(n, d) > 0 ? -n : n;
     float3 r = reflect(d, n);
     float fres = .0204f + .9796f * fifth(saturate(1 + dot(d, n)));
-    float3 refl = reflected(scene, vs, p + n * .022f, r, env, breaker ? 2.6f : 1.8f);
+    float3 refl = reflected(scene, vs, p + n * .022f, r, env, maps, breaker ? 2.6f : 1.8f);
     float tr = 1.f;
     float3 fire = fireRay(p, r, 55, flame, f, tr);
     refl = refl * tr + fire;
@@ -140,13 +158,30 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
             float3 q = (p + sunDir * (.115f + i * .267f) - waterMin) / waterBox;
             thickness += .267f * min(1.5f, float(field.sample(border3, q).w) * 1.65f);
         }
-        float3 transmitted = exp(-float3(2.8, 1.18, .92) * thickness);
-        float crest = smoothstep(.85f, 10.5f, p.y);
-        float caustic = .48f + .93f * fractal(p * float3(1.76, .53, 1.32));
-        base += float3(.003, .016, .022) * crest;
+        float3 transmitted = exp(-float3(3.2, 1.62, 1.13) * thickness);
+        // March the bent view ray through the finite liquid sheet. Thin
+        // sections see the environment beyond the back face. Deep paths
+        // converge to scattered ocean light instead of opaque surface color.
+        float depth = 0, across = 0;
+        for (int i = 0; i < 16; ++i) {
+            float step = .088f + .017f * i;
+            across += step;
+            float3 q = (p + across * bent - waterMin) / waterBox;
+            float mass = float(field.sample(border3, q).w);
+            depth += step * saturate(mass * 2.75f);
+            if (i > 1 && mass < .065f)
+                break;
+        }
+        float3 extinction = exp(-float3(3.7f, 1.79f, 1.49f) * depth);
+        float crest = smoothstep(.91f, 9.3f, p.y);
+        float caustic = .33f + 1.23f * fractal(p * float3(1.89, .58, 1.42));
+        float forwardScatter = .22f + .78f * powr(saturate(dot(d, sunDir)), 4.f);
+        float3 behind = min(float3(1.66f), worldLight(normalize(mix(d, bent, .64f)), env, 3.5f));
+        base = float3(.003, .018, .026) * (1.f + .47f * crest + .64f * caustic);
+        base += behind * extinction * float3(.135, .345, .35) * (.45f + .55f * crest);
         if (lit)
-            base += float3(.052, .185, .156) * transmitted * caustic * (.15f + crest);
-        refl *= .3f + .7f * saturate(.44f + n.y);
+            base += float3(.035, .228, .205) * transmitted * caustic * (.08f + crest) * forwardScatter;
+        refl *= .39f + .61f * saturate(.44f + n.y);
     } else {
         // Integrate the nearby breaking sheet along rays reflected by the ocean.
         float2 span = interval(p, r, waterMin, waterMin + waterBox);
@@ -165,31 +200,38 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
     float spec = powr(saturate(dot(r, sunDir)), 1450.f) * 7.1f + .25f * powr(saturate(dot(r, sunDir)), 158.f);
     if (lit)
         c += sunlight * spec;
-    float3 bubbles = float3(.36, .472, .515) * (.67f + .31f * n.y);
+    float3 bubbles = float3(.297, .392, .44) * (.64f + .32f * n.y);
     if (lit)
         bubbles += sunlight * (.18f + .44f * saturate(dot(n, sunDir))) * exp(-thickness * 1.6f);
     c = mix(c, bubbles, foam);
-    return c + localRate(p, f) * (float3(.114, .15, .16) + foam * .42f);
+    return c + localRate(p, f) * (float3(.070, .112, .127) + foam * .34f);
 }
 float seaDistance(float3 p, texture2d<float> clockMap) {
     float a = clockMap.sample(smooth3, p.xz / 96 + .5f).r;
     return p.y - swell(p.xz, a).x;
 }
-// Five by seven stencil on the white fuselage stripe.
-bool registration(float2 q) {
-    if (any(q < 0.f) || q.x >= 35.f || q.y >= 7.f)
-        return false;
-    const uint rows[] = {30, 17, 17, 30, 20, 18, 17, 31, 16, 16, 30, 16, 16, 31, 15, 16, 16, 14, 1, 1, 30,
-                         0,  0,  0,  31, 0,  0,  0,  14, 17, 19, 21, 25, 17, 14, 31, 1,  2,  4,  8, 8, 8};
-    uint x = uint(q.x), y = uint(q.y);
-    return x % 6 < 5 && (rows[(x / 6) * 7 + y] & (16u >> (x % 6))) != 0;
+// Use the actual triangle UV basis. The source maps are OpenGL normal
+// maps, with positive tangent Y pointing toward decreasing image rows.
+float3 mappedNormal(device const Vertex *v, float3 n, float3 bump) {
+    float2 a = v[1].local.xy - v[0].local.xy, b = v[2].local.xy - v[0].local.xy;
+    float3 e = v[1].pos.xyz - v[0].pos.xyz, g = v[2].pos.xyz - v[0].pos.xyz;
+    float det = a.x * b.y - a.y * b.x;
+    float3 tangent = (e * b.y - g * a.y) * sign(det);
+    tangent -= n * dot(n, tangent);
+    if (dot(tangent, tangent) < 1.e-17f)
+        return n;
+    tangent = normalize(tangent);
+    float3 bitangent = cross(n, tangent);
+    bitangent *= sign(dot(bitangent, (e * b.x - g * a.x) * sign(det)));
+    return normalize(n * max(.19f, bump.z) + tangent * bump.x + bitangent * bump.y);
 }
 kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                        device const Vertex *vs [[buffer(1)]], constant Frame &f [[buffer(2)]],
                        texture2d<float> env [[texture(0)]], texture3d<half> field [[texture(1)]],
                        texture3d<half> gas [[texture(2)]], texture2d<float> clockMap [[texture(3)]],
                        texture2d<half, access::read_write> hdr [[texture(4)]],
-                       array<texture2d<float>, 6> maps [[texture(5)]],
+                       array<texture2d<float>, SURFACE_COUNT> maps [[texture(5)]],
+                       texture3d<half> foamHistory [[texture(5 + SURFACE_COUNT)]],
                        uint2 gid [[thread_position_in_grid]]) {
     uint sampleId = f.count.y;
     float2 jitter = fract(.5f + float2(.75487767f, .56984029f) * float(sampleId));
@@ -289,18 +331,25 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
         float age = clockMap.sample(smooth3, p.xz / 96 + .5f).r;
         float3 n;
         if (breaker) {
-            float3 q = float3(p.x * 2.8f - .63f * p.y, p.y * .97f, p.z * 2.6f);
+            float3 location = (p - waveN * .084f - waterMin) / waterBox;
+            float2 air = float2(foamHistory.sample(border3, location).xy);
+            float3 flow = float3(field.sample(border3, location).xyz);
+            float3 exposed = p - flow * min(air.y, .52f) * .34f;
+            float3 q = float3(exposed.x * 2.71f - .56f * exposed.y, exposed.y * .92f, exposed.z * 2.56f);
+            q.x += .65f * sin(.92f * p.y + .52f * p.z);
             float eddy = fractal(q * .62f);
             float3 cascade = q + 2.13f * eddy;
             float a = fractal(cascade), b = fractal(cascade * 3.5f + 3.4f);
-            float3 streak = float3(a, b, noise3(cascade * 6.5f)) - .5f;
-            n = normalize(waveN + .89f * streak);
-            float crust = smoothstep(6.1f, 10.5f, p.y);
-            float speed = length(float3(field.sample(border3, (p - waterMin) / waterBox).xyz));
-            float peak = smoothstep(.71f, 1.11f, a * .62f + b * .34f + crust * .52f + .041f * (speed - 4));
-            float lace = smoothstep(.62f, .86f, a * .49f + eddy * .41f + b * .32f + streak.z * .18f);
+            float fine = noise3(cascade * 12.1f + 2.57f * b);
+            float3 streak = float3(a, b, fine) - .5f;
+            n = normalize(waveN + streak * (.46f + .68f * air.x));
+            float crust = smoothstep(6.42f, 10.58f, p.y);
+            float strands = .47f * a + .34f * b + .19f * fine;
+            float crest = smoothstep(.72f, 1.13f, strands + .39f * crust + .23f * air.x);
+            float lace = smoothstep(.612f, .778f, .61f * strands + .39f * eddy + .125f * air.x);
+            float veins = smoothstep(.54f, .85f, b * .72f + fine * .28f) * smoothstep(.42f, .78f, eddy);
             froth =
-                saturate(peak + .41f * lace + (.37f + .35f * lace) * (1 - smoothstep(.1f, 1.14f, p.y)) * b);
+                saturate(crest + .45f * lace + .34f * veins + .56f * (1 - smoothstep(.05f, 1.31f, p.y)) * b);
         } else {
             float2 xz = p.xz;
             float2 slope = swell(xz, age).yz;
@@ -317,41 +366,73 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             n = normalize(float3(-slope.x * attenuation, 1, -slope.y * attenuation));
             float3 q0 = (float3(p.x, .14, p.z) - waterMin) / waterBox;
             float density = float(field.sample(border3, q0).w);
-            float wash = 1 - exp(-1.86f * density - .63f * mist);
+            float bubbles = float(foamHistory.sample(border3, q0).x);
+            float wash = 1 - exp(-1.72f * density - .53f * mist - 1.17f * bubbles);
             float foamNoise = .39f * a + .48f * b + .24f * c;
             froth = smoothstep(.692f - .159f * wash, .814f - .115f * wash, foamNoise) * (.09f + .58f * wash);
             froth += .034f * wash;
         }
-        c = liquid(p, d, n, froth, breaker, scene, vs, env, field, gas, f);
+        c = liquid(p, d, n, froth, breaker, scene, vs, env, field, gas, maps, f);
     } else if (hit.mat.w < 0)
         c = sky(d, env);
     else {
         float3 n = hit.n, col = hit.mat.rgb;
         int kind = int(hit.mat.w);
         float3 model = hit.model;
-        if (kind == 7) {
-            float stripe = model.y - .105f * max(0.f, -model.x - .58f);
-            float width = .153f - .022f * max(0.f, -model.x - .58f);
-            if (abs(stripe) < width + .048f || stripe < -.45f)
-                col = float3(.01, .023, .037);
-            if (abs(stripe) < width)
-                col = float3(.866, .82, .69);
-            float2 q = float2(model.x + .125f + stripe * .17f, .094f - stripe) / .027f;
-            if (model.z < 0)
-                q.x = 35.f - q.x;
-            if (registration(q))
-                col = float3(.014, .029, .042);
-            kind = 1;
+        float rough = .52f, metal = 0;
+        bool scanned = kind >= 10 && kind <= 12;
+        bool aircraft = kind >= 13 && kind <= 18;
+        constexpr sampler assets(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+        if (scanned) {
+            int base = 6 + (kind - 10) * 3;
+            float lod = clamp(log2(max(.5f, dist * (kind == 11   ? .043f
+                                                    : kind == 10 ? .28f
+                                                                 : .84f))),
+                              0.f, 6.f);
+            float3 arm = maps[base + 2].sample(assets, model.xy, level(lod)).rgb;
+            col = maps[base].sample(assets, model.xy, level(lod)).rgb * mix(.28f, 1.f, arm.r);
+            float3 bump = maps[base + 1].sample(assets, model.xy, level(lod)).rgb * 2 - 1;
+            n = mappedNormal(vs + hit.start, n, bump);
+            float wetness = 1.f - smoothstep(.07f, .62f, p.y + noise3(p * 4.7f) * .28f);
+            col *= 1.f - .54f * wetness;
+            metal = arm.b;
+            rough = mix(max(.24f, arm.g), .128f, wetness);
         }
-        if (kind == 8) {
-            float chine = model.y + 1.76f - .103f * sq(max(0.f, model.x - 1.27f));
-            if (chine < 0)
-                col = float3(.012, .026, .039);
-            else if (chine < .037f)
-                col = float3(.71, .067, .006);
-            kind = 1;
+        if (aircraft) {
+            int tex = kind <= 14 ? 15 : kind + 1;
+            float lod = clamp(log2(max(.35f, dist * .068f)), 0.f, 5.f);
+            col = maps[tex].sample(assets, model.xy, level(lod)).rgb;
+            float wear = fractal(float3(model.xy * 252.f, model.z * .53f));
+            float grain = noise3(float3(model.xy * 1394.f, 19.f));
+            rough = kind == 15 ? .47f : kind == 13 ? .142f + wear * .24f : .355f;
+            metal = kind == 15 ? .66f : kind == 13 ? .12f : .18f;
+            if (kind == 13) {
+                // Preserve the lettering and pinstripes while warming the
+                // original yellow paint to high visibility rescue orange.
+                float enamel = smoothstep(.026f, .17f, col.g - col.b) * smoothstep(.21f, .59f, col.r);
+                col *= mix(float3(1), float3(.988, .196, .086), enamel);
+                // Riveted panel seams and worn edges follow the rigid body.
+                float3 delta = p - f.plane.xyz;
+                float3 local = float3(dot(delta, f.longitudinal.xyz), dot(delta, f.vertical.xyz),
+                                      dot(delta, f.lateral.xyz));
+                float2 sheet = abs(local.z) > 1.05f && local.y > .41f ? local.zx : local.xy;
+                float seam = abs(fract(sheet.x / .67f + .224f) - .5f);
+                float rivet = length(float2(seam - .035f, (fract(sheet.y * 13.f) - .5f) * .115f));
+                float joint = 1.f - smoothstep(.003f, .014f, seam);
+                float stud = 1.f - smoothstep(.006f, .017f, rivet);
+                float salt = fractal(local * float3(3.1f, 11.4f, 4.13f));
+                col *= .92f + .14f * salt - .38f * joint - .33f * stud;
+                col = mix(col, float3(.67, .64, .59),
+                          .25f * stud + .36f * joint * smoothstep(.65f, .82f, salt));
+                float3 tangent = abs(local.z) > 1.05f && local.y > .41f ? f.lateral.xyz : f.longitudinal.xyz;
+                n = normalize(n + tangent * (joint * .095f + stud * .14f + .016f * (salt - .5f)));
+                rough = clamp(rough + .19f * (salt - .5f) - .095f * stud, .14f, .59f);
+            }
+            col *= .81f + .22f * wear + .14f * grain;
+            n = mappedNormal(vs + hit.start, n, float3(wear - .5f, grain - .5f, 16.f));
         }
-        float rough = .52f;
+        if (kind == 19)
+            kind = 2;
         if (kind == 3 || kind == 6 || kind == 1) {
             float3 absN = abs(n);
             float3 tangent = absN.x > absN.z ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -383,17 +464,6 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float3 grain = float3(finishNoise - .5f, noise3(model * 91) - .5f, noise3(model * 42) - .5f);
             n = normalize(n + .078f * grain);
             col *= .81f + finishNoise * .13f + worn * .18f;
-            float seam = abs(fract((model.x + .1f) * 1.6f) - .5f);
-            float rivet = length(float2(seam, abs(fract(model.y * 12) - .5f) * .16f));
-            if (abs(model.z) < 1.f && abs(model.y) < .76f && kind == 1) {
-                col *= .73f + .27f * smoothstep(.004f, .012f, seam);
-                if (rivet < .022f)
-                    col *= .4f;
-            }
-            float2 badge = abs(model.xy - float2(-4.29f, 1.34f));
-            if (model.x < -3.64f && abs(model.z) < .12f && min(badge.x, badge.y) < .071f &&
-                max(badge.x, badge.y) < .267f)
-                col = float3(.9, .84, .69);
         }
         float3 r = reflect(d, n);
         if (kind == 3)
@@ -424,6 +494,10 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                 }
             }
             float3 light = indirect * .368f + float3(.029, .044, .055) * (.34f + .66f * ao);
+            if (aircraft) {
+                float bounce = .14f + .86f * saturate(dot(n, normalize(float3(-.22f, .76f, .81f))));
+                light += float3(.249f, .219f, .183f) * bounce * (.28f + .72f * ao);
+            }
             float3 delta = f.fire.xyz + float3(0, 1.32, 0) - p;
             float3 fireLight =
                 float3(11, 2.55, .27) * saturate(dot(normalize(delta), n)) / (1 + dot(delta, delta));
@@ -433,25 +507,37 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                 light += float3(3.1, 2.73, 2.15) * spot * (.24f + .76f * saturate(-dot(n, d))) /
                          (1 + dist * dist * .004f);
             float3 direct = sunlight * ndl * 2.08f;
-            float3 f0 = float3(.039f);
-            rough = kind == 2   ? .102f
-                    : kind == 1 ? .126f + .243f * rough
-                    : kind == 6 ? .247f + .32f * rough
-                                : max(.42f, rough);
+            float3 f0 = mix(float3(.039f), col, metal);
+            rough = scanned || aircraft ? rough
+                    : kind == 2         ? .102f
+                    : kind == 1         ? .126f + .243f * rough
+                    : kind == 6         ? .247f + .32f * rough
+                                        : max(.42f, rough);
             if (kind == 6)
                 f0 = mix(float3(.068f), col, .43f);
-            c = col * (light + direct);
+            c = col * (light + direct) * (1.f - .61f * metal);
             if (kind == 2) {
                 // View through the windscreen into the cabin.
                 Hit inside = closest(scene, vs, p + .02f * d, d, 2.6f);
-                float3 interior = inside.mat.w == 2.f ? worldLight(d, env, 1.8f) : inside.mat.rgb * .102f;
-                if (inside.mat.w == 7.f)
-                    interior = float3(.064, .074, .068);
-                c = .52f * col + interior * float3(.106, .162, .21);
+                float3 interior = inside.mat.w == 19.f ? worldLight(d, env, 1.8f) : inside.mat.rgb * .102f;
+                if (inside.mat.w >= 15.f && inside.mat.w <= 18.f)
+                    interior =
+                        maps[int(inside.mat.w) + 1].sample(assets, inside.model.xy, level(1.f)).rgb * .43f;
+                c = .52f * col + interior * float3(.178, .236, .245);
             }
-            if (kind == 1 || kind == 2 || kind == 6) {
-                float3 F = fresnel(kind == 2 ? float3(.236f) : f0, -dot(n, d));
-                float3 spec = reflected(scene, vs, p + .016f * n, r, env, rough * 9.5f);
+            if (kind == 1 || kind == 2 || kind == 6 || aircraft || scanned) {
+                float3 F = fresnel(kind == 2 ? float3(.117f) : f0, -dot(n, d));
+                float3 spec = reflected(scene, vs, p + .016f * n, r, env, maps, rough * 9.5f);
+                if (kind == 2) {
+                    // A slightly curved, wet pane scatters the horizon at its edges.
+                    float wet = fractal(float3(model.xy * 224.f, model.z * .74f));
+                    spec *= .76f + .41f * wet;
+                }
+                if (aircraft || kind == 2) {
+                    float rim = fifth(saturate(1 + dot(n, d)));
+                    float edge = saturate(dot(n, sunDir) + .24f);
+                    c += sunlight * rim * edge * (.52f + .48f * ao);
+                }
                 c = mix(c, spec * (.29f + .71f * ao), F * (1 - .55f * rough));
                 c += direct * highlight(n, -d, sunRay, rough, f0);
                 c += fireLight * highlight(n, -d, normalize(delta), max(.34f, rough), f0);
@@ -464,8 +550,9 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                 mix(float3(.212, .302, .392), float3(.79, .513, .316), powr(saturate(dot(d, sunDir)), 12.f)),
                 haze);
     }
-    c = mix(c, float3(.46, .52, .54), 1.f - exp(-mist * .75f));
-    c += sunlight * .075f * exp(-11.f * length(d - sunDir));
+    c = mix(c, mix(float3(.34, .439, .48), float3(.89, .71, .54), powr(saturate(dot(d, sunDir)), 13.f)),
+            1.f - exp(-mist * .69f));
+    c += sunlight * .087f * exp(-9.f * length(d - sunDir));
     float transmission = 1;
     float3 emitted = fireRay(o, d, dist, gas, f, transmission);
     c = emitted + transmission * c;
@@ -475,8 +562,10 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
         float s = saturate(dot(pixel, source) / dot(source, source));
         float radius = mix(tan(acos(f.forward.w)) / f.right.w, .076f, s);
         float glow = exp(-sq(length(pixel - s * source) / radius) * 1.98f);
-        if (dist > 1)
-            c += float3(1, .81, .49) * (.074f + s * .45f) * glow;
+        if (dist > 1) {
+            float path = 1.f - exp(-.146f * min(20.f, dist));
+            c += float3(1, .81, .49) * (.026f + s * .227f) * glow * path;
+        }
     }
     c = clamp(c, 0.f, 32.f);
     if (sampleId)
@@ -519,6 +608,8 @@ struct Drop {
     float4 pos [[position]];
     float size [[point_size]];
     float range, brightness, alpha;
+    float2 stretch;
+    float radius;
 };
 vertex Drop waterPoint(uint id [[vertex_id]], device const Particle *ps [[buffer(0)]],
                        constant Frame &f [[buffer(1)]]) {
@@ -527,23 +618,35 @@ vertex Drop waterPoint(uint id [[vertex_id]], device const Particle *ps [[buffer
     float z = dot(d, f.forward.xyz);
     float scale = float(f.count.w) / max(1.f, z);
     float r = float(scramble(id) >> 8) / 16777216.f;
-    float size = scale * (.005f + .027f * r * r);
-    float alpha = a.p.w > .82f || a.p.w < .055f ? .59f : .08f;
+    float size = scale * (.0041f + .047f * powr(r, 4.f));
+    float2 velocity = float2(dot(a.v.xyz, f.right.xyz), -dot(a.v.xyz, f.up.xyz));
+    float2 motion = velocity * .092f;
+    float alpha = a.p.w > .82f || a.p.w < .055f ? .67f : .117f;
     float4 p = float4(dot(d, f.right.xyz) / (f.right.w * f.up.w), dot(d, f.up.xyz) / f.right.w, z * .5f, z);
     if (a.p.y < .06f || z < .21f)
         p = float4(-2, -2, 0, 1);
-    return {p, clamp(size, 1.f, 9.f), length(d), .75f + localRate(a.p.xyz, f), alpha * min(1.f, size)};
+    float diameter = clamp(size, 1.f, 9.f);
+    return {p, diameter, length(d), .68f + localRate(a.p.xyz, f), alpha * min(1.f, size), motion, diameter};
 }
 fragment half4 spray(Drop s [[stage_in]], float2 pc [[point_coord]], texture2d<half> hdr [[texture(0)]],
                      constant Frame &f [[buffer(0)]]) {
     float2 uv = s.pos.xy / float2(float(f.count.w) * f.up.w, f.count.w);
     float depth = float(hdr.sample(smooth3, uv).a);
     float2 p = pc * 2 - 1;
+    float2 axis = normalize(s.stretch + float2(.0001f, 0));
+    float2 minor = float2(-axis.y, axis.x);
+    p += minor * dot(p, minor) * min(.92f, length(s.stretch));
     float r = dot(p, p);
     if (r > 1 || depth < s.range - .07f)
         discard_fragment();
-    float shine = powr(saturate(1 - length(p - float2(.32, -.32))), 4.f);
-    float3 c = mix(float3(.58, .71, .76), float3(1, .88, .67), uv.x) * (.43f + .6f * r + 5.7f * shine) *
-               s.brightness;
-    return half4(half3(c), half(s.alpha * (.63f + .37f * r)));
+    // Shaded ellipsoidal drops. Bend the background through the droplet,
+    // retaining the golden reflection on the side facing the sun.
+    float facing = sqrt(saturate(1 - r));
+    float2 offset = p * (s.radius * 1.7f / float(f.count.w));
+    float3 refracted = float3(hdr.sample(smooth3, uv - offset).rgb);
+    float3 bent = refracted / (.6f + refracted);
+    float shine = powr(saturate(1 - length(p - float2(.35, -.35))), 6.f);
+    float3 color = mix(float3(.41, .61, .73), float3(1, .83, .63), uv.x);
+    float3 c = (.31f * bent + color * (.38f + .73f * sq(1 - facing) + 9.4f * shine)) * s.brightness;
+    return half4(half3(c), half(s.alpha * smoothstep(0.f, .27f, facing)));
 }

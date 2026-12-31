@@ -240,6 +240,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     double last, accumulator;
     unsigned sampleIndex;
 }
+- (void)refreshScene:(NSNotification *)note;
 - (void)pauseGame;
 - (void)releaseMouse;
 @end
@@ -266,8 +267,21 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     last = CACurrentMediaTime();
     dirty = true;
     self.delegate = self;
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                       selector:@selector(refreshScene:)
+                                                           name:NSWorkspaceScreensDidWakeNotification
+                                                         object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                       selector:@selector(refreshScene:)
+                                                           name:NSWorkspaceSessionDidBecomeActiveNotification
+                                                         object:nil];
     [self resizeTarget];
     return self;
+}
+// A sleeping or covered CAMetalLayer may lose the last presented surface
+// after the stationary renderer has gone idle. Restart camera samples only.
+- (void)refreshScene:(NSNotification *)note {
+    dirty = true;
 }
 - (void)resizeTarget {
     if (!hud || self.bounds.size.height < 1 || self.bounds.size.width < 1)
@@ -519,10 +533,18 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     [self.window makeFirstResponder:self.game];
     [NSApp activateIgnoringOtherApps:YES];
 }
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    [self.game refreshScene:note];
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
+    if (self.window.occlusionState & NSWindowOcclusionStateVisible)
+        [self.game refreshScene:note];
+}
 - (void)windowDidResignKey:(NSNotification *)note {
     [self.game pauseGame];
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self.game];
     [self.game releaseMouse];
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {

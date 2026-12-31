@@ -63,8 +63,8 @@ void World::pose() {
     float rise = std::max(0.f, x - 17.f);
     plane = {x, 3.88f + .28f * sinf(t * 1.5f) + rise * rise * .042f,
              channel(std::min(17.f, x)) - .34f * rise};
-    roll = -.226f * cosf(t * 1.1f);
-    bank = -.345f * expf(-t * .8f) - atanf(.6615f * cosf(std::min(16.75f, x - .25f) * .245f));
+    roll = -.142f * cosf(t * 1.1f);
+    bank = -.183f * expf(-t * .8f) - atanf(.6615f * cosf(std::min(16.75f, x - .25f) * .245f));
     climb = -.147f * cosf(t * 1.45f) + std::min(.5f, rise * .06f);
 }
 void World::reset(int index) {
@@ -81,11 +81,13 @@ void World::reset(int index) {
         float sign = i % 2 ? 1.f : -1.f, k = float(i);
         b.p = {sign * (3.7f + .95f * k), .62f + fmodf(k, 3.f) * 1.2f, -3.f - .26f * k - .1f * k * k};
         if (i == 1)
-            b.p = {2.11f, 1.34f, -5.53f};
+            b.p = {2.84f, .55f, -5.96f};
         b.v = {sign * .55f, .15f * k, .42f};
         b.omega = {1.2f * sign, .63f, k * .26f};
         b.q = turn(k * .57f, normalized(V{1, .4f, .6f}));
-        b.halfSize = i % 3 == 0 ? V{.44f, .44f, .44f} : V{.83f, .074f, .19f};
+        if (i % 3 == 0)
+            b.q = simd_mul(b.q, turn(-.21f, V{0, 1, 0}));
+        b.halfSize = i % 3 == 0 ? V{.788f, .31f, .357f} : V{.83f, .074f, .19f};
         b.mass = i % 3 == 0 ? 9.f : 3.f;
     }
 }
@@ -156,7 +158,7 @@ void World::step(Input in) {
         gulls[i] += tick * beam.rate(gull(i, gulls[i]));
     if (sandbox)
         return;
-    V engine = plane + V{2.6f * cosf(bank), 2.6f * sinf(climb), -2.6f * sinf(bank)};
+    V engine = plane + simd_act(orientation(), V{3.41f, 0, 0});
     flight += tick * std::max(beam.rate(plane), beam.rate(engine));
     pose();
     for (int i = 0; i < mission; i++) {

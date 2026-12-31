@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <string>
 #include <cstdint>
 
 namespace tl {
@@ -79,6 +80,9 @@ struct World {
     void reset(int index);
     void run();
     void pose();
+    Q orientation() const {
+        return simd_mul(turn(bank, V{0, 1, 0}), simd_mul(turn(climb, V{0, 0, 1}), turn(roll, V{1, 0, 0})));
+    }
     void step(Input input);
     int goal() const;
     V target() const;
@@ -94,12 +98,15 @@ struct Vertex {
 static_assert(sizeof(Vertex) == 64);
 struct Frame {
     F eye, forward, right, up, fire, plane;
+    F longitudinal, vertical, lateral;
     simd_uint4 count;
 };
-static_assert(sizeof(Frame) == 112);
+static_assert(sizeof(Frame) == 160);
 
 struct Geometry {
-    std::vector<Vertex> vertices;
+    std::vector<Vertex> vertices, otter, propeller, crate;
+    size_t staticVertices = 0;
+    void load(const std::string &resources);
     void build(const World &w);
 };
 } // namespace tl

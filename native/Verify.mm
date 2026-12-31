@@ -87,19 +87,34 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
            renderer.count(), FIRE_X * FIRE_Y * FIRE_Z);
     check(renderer.count() == 10000000 && target.width == 1920 && target.height == 1200,
           "Maximum quality contract failed");
+    check(renderer.triangleCount() > 195000, "Missing aircraft or coastal scan geometry");
     auto first = pixels(target);
     auto original = renderer.sampleDrops();
     auto cold = renderer.readGas();
+    auto clean = renderer.readFoam();
     for (unsigned i = 1; i < STILL_SAMPLES; i++)
         @autoreleasepool {
             renderer.render(w, 0, target, nil, i);
         }
     check(cold == renderer.readGas(), "Static accumulation advanced fire");
+    check(clean == renderer.readFoam(), "Static render advanced foam");
     auto frozen = renderer.sampleDrops();
     check(memcmp(frozen.data(), original.data(), original.size() * sizeof(F)) == 0,
           "Static accumulation advanced water");
     save(target, [dir stringByAppendingPathComponent:@"harbor.png"]);
     auto refined = pixels(target);
+    // The initial view of the Otter should contain the red-orange paint.
+    // Unbound textures may render black even with API validation enabled.
+    size_t paintPixels = 0;
+    for (unsigned y = FRAME_HEIGHT * 2 / 5; y < FRAME_HEIGHT * 3 / 5; ++y) {
+        for (unsigned x = FRAME_WIDTH * 2 / 5; x < FRAME_WIDTH * 3 / 5; ++x) {
+            uint32_t pixel = refined[y * FRAME_WIDTH + x];
+            unsigned red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
+            paintPixels += red > 85 && red > green * 1.46f && red > blue * 1.45f;
+        }
+    }
+    check(paintPixels > 2500, "Missing Otter paint");
+    printf("Otter paint verified on %zu central pixels\n", paintPixels);
 
     w.beam.aim(fireBase);
     renderer.render(w, 0, target);
@@ -132,6 +147,23 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     w.beam.aim(V{-7, 5, -16});
     w.beam.lit = true;
     renderer.render(w, 2, target);
+    auto foam = renderer.readFoam();
+    size_t altered = 0, leaked = 0;
+    for (unsigned j = 0; j < foam.size(); j += 2) {
+        check(foam[j] <= 0x3c00 && (foam[j + 1] & 0x7c00) != 0x7c00, "Invalid aeration scalar");
+        if (clean[j] == foam[j])
+            continue;
+        unsigned k = j / 2;
+        V pos = V{-19.2f, -.48f, -21.76f} +
+                .16f * (V{float(k % WATER_X), float(k / WATER_X % WATER_Y), float(k / (WATER_X * WATER_Y))} +
+                        .5f);
+        if (w.beam.rate(pos) == 0)
+            ++leaked;
+        ++altered;
+    }
+    printf("Aeration volume: %zu changed, %zu outside beam\n", altered, leaked);
+    check(altered > 150 && leaked == 0, "Foam locality failed");
+    save(target, [dir stringByAppendingPathComponent:@"breaker.png"]);
     auto after = renderer.sampleDrops();
     size_t moving = 0, still = 0;
     for (size_t i = 0; i < original.size(); i += 2) {
@@ -149,6 +181,7 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     check(gas == renderer.readGas(), "Unlit fire changed");
     w.beam.lit = false;
     renderer.render(w, 3, target);
+    check(foam == renderer.readFoam(), "Paused foam drifted");
     auto paused = renderer.sampleDrops();
     check(memcmp(after.data(), paused.data(), paused.size() * sizeof(F)) == 0, "Paused water drifted");
     w.beam.lit = true;
@@ -185,6 +218,7 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     w.reset(2);
     w.run();
     renderer.render(w, 0, target);
+    check(clean == renderer.readFoam(), "Foam did not reset");
     auto reset = renderer.sampleDrops();
     check(memcmp(reset.data(), original.data(), original.size() * sizeof(F)) == 0, "Seed mismatch");
     save(target, [dir stringByAppendingPathComponent:@"cranes.png"]);
@@ -217,6 +251,8 @@ void verify(MetalEngine &renderer, NSString *dir, bool stress) {
         printf("1920x1200, 60 frames x 4 ticks, wall %.2f ms/frame\n",
                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() * 1000 / 60);
     }
+    check(renderer.gridMatchesRebuild(), "Grid momentum does not match full scatter");
+    puts("Full particle scatter matches the incremental mass and momentum grid");
     puts("PASS");
 }
 } // namespace tl
