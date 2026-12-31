@@ -1,0 +1,247 @@
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+
+struct Frame {
+    float4 eye, forward, right, up, fire, plane;
+    uint4 count;
+};
+struct Particle {
+    float4 p, v;
+};
+struct GridCell {
+    atomic_int n, x, y, z;
+};
+constant float3 waterMin(-19.2, -.48, -21.76);
+constant float3 waterDim(WATER_X, WATER_Y, WATER_Z);
+constant float cellWidth = .16;
+constant float3 waterBox = waterDim * cellWidth;
+constant float3 fireDim(FIRE_X, FIRE_Y, FIRE_Z);
+constant float3 fireSize = fireDim * .05;
+constant sampler smooth3(coord::normalized, address::clamp_to_edge, filter::linear);
+constant sampler border3(coord::normalized, address::clamp_to_zero, filter::linear);
+
+float localRate(float3 p, constant Frame &f) {
+    float3 d = p - f.eye.xyz;
+    float z = dot(d, f.forward.xyz);
+    return f.eye.w * smoothstep(f.forward.w, f.fire.w, z * rsqrt(max(1e-6f, dot(d, d)))) *
+           saturate((70.f - z) / 24.f);
+}
+uint scramble(uint a) {
+    a ^= a >> 16;
+    a *= 0x7feb352du;
+    a ^= a >> 15;
+    a *= 0x846ca68bu;
+    a ^= a >> 16;
+    return a;
+}
+float random01(thread uint &state) {
+    state = scramble(state + 0x9e3779b9u);
+    return float(state >> 8) / 16777216.f;
+}
+float noise3(float3 p) {
+    float3 i = floor(p), u = fract(p);
+    u = u * u * (3 - 2 * u);
+    uint h = as_type<uint>(int(i.x) + 157 * int(i.y) + 113 * int(i.z));
+    float4 a = float4(scramble(h), scramble(h + 1), scramble(h + 157), scramble(h + 158)) / 4294967296.f;
+    h += 113;
+    float4 b = float4(scramble(h), scramble(h + 1), scramble(h + 157), scramble(h + 158)) / 4294967296.f;
+    float4 c = mix(a, b, u.z);
+    return mix(mix(c.x, c.y, u.x), mix(c.z, c.w, u.x), u.y);
+}
+float fractal(float3 p) {
+    return .57f * noise3(p) + .27f * noise3(p * 2.14f + 7.23f) + .16f * noise3(p * 4.4f - 3.12f);
+}
+float3 flameMin(constant Frame &f) {
+    return f.fire.xyz - float3(fireSize.x * .5f, .06f, fireSize.z * .5f);
+}
+
+kernel void seedWater(device Particle *drops [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    uint s = id + 3371;
+    float u = random01(s), t = random01(s), v = random01(s), j = random01(s), k = random01(s);
+    float3 pos, vel;
+    if (k < .82f) {
+        // Seed a breaking sheet with finite thickness, a curling lip and airborne foam.
+        float x = -16.8f + 18.7f * u;
+        float amp = exp(-powr(abs((x + 7.4f) / 7.35f), 2.f));
+        float h = .58f + 10.03f * amp + .29f * sin(x * 3.6f + t * 4) + .14f * sin(x * 7.8f);
+        float z = -17.35f + 3.33f * cos((t + .061f) * 5.77f) + .067f * x;
+        float spread = (v - .5f) * (.83f + 1.5f * (1.f - t));
+        float jet = (k < .055f) ? j * j * 2.35f : 0.f;
+        if (jet > 0) {
+            t = .935f + .065f * v;
+            z = -17.35f + 3.33f * cos((t + .061f) * 5.77f) + .067f * x;
+        }
+        pos = float3(x - 3.61f * sin(4.1f * t) * amp + jet * .62f, t * h - .14f + jet * (1.44f - .41f * jet),
+                     z + spread + jet + .14f * sin(x * 4.8f + t));
+        vel = float3(.7f + t * 2.6f, 2.f + 3.5f * sin(4.02f * t) - jet, 1.1f + t * 4.f);
+    } else {
+        float r = random01(s), side = (u < .5f) ? -1.f : 1.f;
+        float x = -3.67f + 4.52f * v;
+        pos = float3(x + side * (.63f + r * r * 3.f) + .62f * sin(15 * j), .12f + t * t * (1.08f + 4.1f * r),
+                     -11.05f + x * .52f + side * (1.33f + r * 2.27f) + .54f * cos(15 * j));
+        vel = float3((v - .5f) * 4.f, j * 8.f - 2.f, side * (.35f + t * 2.7f));
+    }
+    drops[id] = {float4(pos, k), float4(vel, 0)};
+}
+kernel void deposit(device const Particle *drops [[buffer(0)]], device GridCell *cells [[buffer(1)]],
+                    uint id [[thread_position_in_grid]]) {
+    Particle p = drops[id];
+    int3 i = int3(floor((p.p.xyz - waterMin) / cellWidth));
+    if (any(i < 0) || any(i >= int3(waterDim)))
+        return;
+    uint address = (i.z * WATER_Y + i.y) * WATER_X + i.x;
+    device GridCell &c = cells[address];
+    int3 v = int3(clamp(p.v.xyz, -30.f, 30.f) * 256);
+    atomic_fetch_add_explicit(&c.n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c.x, v.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c.y, v.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c.z, v.z, memory_order_relaxed);
+}
+kernel void normalizeGrid(device const int4 *sums [[buffer(0)]], constant Frame &f [[buffer(1)]],
+                          texture3d<half, access::write> field [[texture(0)]],
+                          uint3 i [[thread_position_in_grid]]) {
+    int4 c = sums[(i.z * WATER_Y + i.y) * WATER_X + i.x];
+    float3 velocity = float3(c.yzw) / (256.f * max(1, c.x));
+    float rest = max(1.f, float(f.count.x) * .000014f);
+    float density = float(c.x);
+    if (all(i > 0u) && all(i + 1u < uint3(WATER_X, WATER_Y, WATER_Z))) {
+        uint k = (i.z * WATER_Y + i.y) * WATER_X + i.x;
+        int adjacent = sums[k + 1].x + sums[k - 1].x + sums[k + WATER_X].x + sums[k - WATER_X].x +
+                       sums[k + WATER_X * WATER_Y].x + sums[k - WATER_X * WATER_Y].x;
+        density = .34f * density + .11f * float(adjacent);
+    }
+    field.write(half4(float4(velocity, density / rest)), i);
+}
+// Weakly compressible particle-in-cell pressure and velocity exchange. Each particle
+// retains its own velocity, even where several particles share a frozen grid cell.
+kernel void advanceWater(device Particle *drops [[buffer(0)]], constant Frame &f [[buffer(1)]],
+                         texture3d<half> field [[texture(0)]], uint id [[thread_position_in_grid]]) {
+    Particle a = drops[id];
+    float3 p = a.p.xyz, v = a.v.xyz;
+    float dt = localRate(p, f) * (1.f / 120.f);
+    if (dt == 0.f)
+        return;
+    float3 uv = (p - waterMin) / waterBox, h = 1.f / waterDim;
+    float4 sample = float4(field.sample(border3, uv));
+    float3 grad = 0.f;
+    for (uint axis = 0; axis < 3; axis++) {
+        float3 d = 0;
+        d[axis] = h[axis];
+        float lo = float(field.sample(border3, uv - d).w), hi = float(field.sample(border3, uv + d).w);
+        grad[axis] = (max(hi - 1.f, 0.f) - max(lo - 1.f, 0.f)) / (2.f * cellWidth);
+    }
+    float3 pressure = -5.8f * grad / max(sample.w, .85f);
+    float3 visc = (sample.xyz - v) * 4.35f * saturate(sample.w);
+    v += dt * (clamp(pressure, -51.f, 51.f) + visc + float3(0, -9.81f, 0));
+    v = clamp(v, -25.f, 25.f);
+    p += v * dt;
+    float surface = .086f * sin(1.8f * p.z + .51f * p.x - 2 * a.v.w);
+    if (p.y < surface) {
+        p.y = surface + .001f;
+        v.y = abs(v.y) * .19f;
+        v.xz *= exp(-2.75f * dt);
+    }
+    float3 toPlane = p - f.plane.xyz;
+    float len = length(toPlane);
+    if (len < .83f && len > .001f) {
+        float3 n = toPlane / len;
+        p = f.plane.xyz + .83f * n;
+        v -= 1.3f * min(0.f, dot(v, n)) * n;
+    }
+    drops[id] = {float4(p, a.p.w), float4(v, a.v.w + dt)};
+}
+kernel void oceanClock(texture2d<float, access::read_write> ages [[texture(0)]],
+                       constant Frame &f [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {
+    float2 xz = (float2(i) + .5f) / SEA_SIDE * 96.f - 48.f;
+    float age = f.count.y == 0 ? 0.f : ages.read(i).r;
+    ages.write(float4(f.count.y == 0 ? 0.f : age + localRate(float3(xz.x, 0, xz.y), f) / 120.f), i);
+}
+
+// Fire scalar channels are temperature, fuel, soot and local age. The flow field
+// stores metres per second and the divergence before pressure projection.
+kernel void seedFlame(texture3d<half, access::write> gas [[texture(0)]],
+                      texture3d<half, access::write> velocity [[texture(1)]],
+                      uint3 i [[thread_position_in_grid]]) {
+    float3 q = (float3(i) + .5f) / fireDim;
+    float3 p = (q - float3(.5, 0, .5)) * fireSize;
+    float n = fractal(p * 1.85f);
+    float r = length(p.xz - float2(.078f * p.y + .17f * sin(3 * p.y), .18f * cos(4 * p.y)));
+    float mask = 1 - smoothstep(.13f, 1.21f, r + .091f * p.y - 2.44f * (n - .5f));
+    float hot = mask * saturate(1.32f - .196f * p.y + 1.06f * (n - .5f));
+    float soot = saturate(1.45f - r + .96f * (n - .5f)) * smoothstep(.83f, 2.66f, p.y) *
+                 (1 - smoothstep(4.f, 7.f, p.y)) * n;
+    gas.write(half4(float4(hot, mask * exp(-p.y), soot, 0)), i);
+    velocity.write(half4(float4(.43f * mask, 3.31f * hot + soot, 0, 0)), i);
+}
+kernel void burn(constant Frame &f [[buffer(0)]], texture3d<half> gas [[texture(0)]],
+                 texture3d<half> vel [[texture(1)]], texture3d<half, access::write> next [[texture(2)]],
+                 texture3d<half, access::write> flow [[texture(3)]], uint3 i [[thread_position_in_grid]]) {
+    float3 uv = (float3(i) + .5f) / fireDim, world = flameMin(f) + uv * fireSize;
+    float dt = localRate(world, f) / 120.f;
+    half4 old = gas.read(i), previous = vel.read(i);
+    if (dt == 0.f) {
+        next.write(old, i);
+        flow.write(previous, i);
+        return;
+    }
+    float3 back = uv - float3(previous.xyz) * dt / fireSize;
+    float3 adv = float3(gas.sample(border3, back).xyz);
+    float3 v = float3(vel.sample(border3, back).xyz);
+    float3 p = world - f.fire.xyz;
+    float age = float(old.w) + dt;
+    // A pair of leaking drums at the base continuously feed the flame.
+    float r = length(float2(abs(p.x) - .6f, p.z));
+    float source = (1 - smoothstep(.26f, .7f, r)) * (1 - smoothstep(.41f, .88f, p.y));
+    float fuel = min(1.5f, adv.y + source * dt * 14);
+    float reaction = min(fuel, dt * 6.5f * smoothstep(.19f, .66f, adv.x + source));
+    float heat = clamp(adv.x + reaction * 1.33f + dt * (source * 4.f - .84f * adv.x - .21f), 0.f, 1.58f);
+    float smoke = min(1.5f, (adv.z + reaction * .58f) * exp(-.43f * dt));
+    float3 eddy = float3(sin(4 * p.z + 3 * age) + cos(5 * p.y - 6 * age), sin(6 * p.x + 4 * p.z),
+                         cos(5 * p.x - 2 * age) + sin(4 * p.y - 3 * age));
+    v += dt * (float3(1.3f, 10.8f * heat - 1.02f * smoke, 0) + eddy * (2 + 5 * heat) - v * 1.15f);
+    next.write(half4(float4(heat, fuel - reaction, smoke, age)), i);
+    flow.write(half4(float4(clamp(v, -7.f, 7.f), 0)), i);
+}
+kernel void divergence(texture3d<half> flow [[texture(0)]], texture3d<half, access::write> div [[texture(1)]],
+                       texture3d<half, access::write> pressure [[texture(2)]],
+                       uint3 i [[thread_position_in_grid]]) {
+    float3 uv = (float3(i) + .5f) / fireDim;
+    float d = 0;
+    for (uint k = 0; k < 3; k++) {
+        float3 h = 0;
+        h[k] = 1.f / fireDim[k];
+        d += float(flow.sample(smooth3, uv + h)[k]) - float(flow.sample(smooth3, uv - h)[k]);
+    }
+    div.write(half4(.5h * half(d)), i);
+    pressure.write(half4(0), i);
+}
+kernel void jacobi(texture3d<half> p [[texture(0)]], texture3d<half> div [[texture(1)]],
+                   texture3d<half, access::write> q [[texture(2)]], uint3 i [[thread_position_in_grid]]) {
+    uint3 hi = uint3(FIRE_X - 1, FIRE_Y - 1, FIRE_Z - 1);
+    half sum = 0;
+    for (uint k = 0; k < 3; k++) {
+        uint3 a = i, b = i;
+        a[k] = i[k] ? i[k] - 1 : 0;
+        b[k] = min(hi[k], i[k] + 1);
+        sum += p.read(a).x + p.read(b).x;
+    }
+    q.write(half4((sum - div.read(i).x) / 6.h), i);
+}
+kernel void projectFlow(constant Frame &f [[buffer(0)]], texture3d<half> predicted [[texture(0)]],
+                        texture3d<half> p [[texture(1)]],
+                        texture3d<half, access::write> velocity [[texture(2)]],
+                        uint3 i [[thread_position_in_grid]]) {
+    float3 uv = (float3(i) + .5f) / fireDim;
+    float rate = localRate(flameMin(f) + uv * fireSize, f);
+    half4 v = predicted.read(i);
+    if (rate > 0) {
+        for (uint k = 0; k < 3; k++) {
+            float3 h = 0;
+            h[k] = 1.f / fireDim[k];
+            v[k] -= half(.5f * rate) * (p.sample(smooth3, uv + h).r - p.sample(smooth3, uv - h).r);
+        }
+    }
+    velocity.write(v, i);
+}

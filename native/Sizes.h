@@ -1,0 +1,9 @@
+#define WATER_X 160
+#define WATER_Y 96
+#define WATER_Z 112
+#define FIRE_X 112
+#define FIRE_Y 144
+#define FIRE_Z 72
+#define SEA_SIDE 256
+#define LIMIT_DROPS 10000000
+#define DEFAULT_DROPS 524288

@@ -1,0 +1,47 @@
+#pragma once
+#import <MetalKit/MetalKit.h>
+#include "World.hpp"
+#include "Sizes.h"
+namespace tl {
+using Tex = id<MTLTexture>;
+using Buf = id<MTLBuffer>;
+using Cmd = id<MTLCommandBuffer>;
+using Pipeline = id<MTLComputePipelineState>;
+constexpr MTLPixelFormat outputFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+
+class MetalEngine {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> lib;
+    Pipeline seedWater, deposit, normalizeGrid, advanceWater, oceanClock;
+    Pipeline seedFlame, burn, divergence, jacobi, projectFlow, traceScene;
+    id<MTLRenderPipelineState> tone, spray;
+    id<MTLAccelerationStructure> acceleration = nil;
+    Buf drops, sums, triangles, scratch;
+    Tex surfaces[6];
+    Tex field, ages, env, hdr, gas[2], velocity, flow, div, pressure[2];
+    Geometry mesh;
+    unsigned n, pass = 0;
+    bool needsSeed = true;
+    Frame frame{};
+    Tex texture(MTLPixelFormat format, int w, int h, int depth = 1);
+    void scatter(Cmd cmd);
+    void fireTick(Cmd cmd);
+    void buildAS(Cmd cmd, const World &world);
+    void simulate(Cmd cmd, int ticks);
+    void draw(Cmd cmd, Tex output);
+    void dispatch(Cmd cmd, Pipeline kernel, MTLSize size, std::initializer_list<Buf> buffers,
+                  std::initializer_list<Tex> textures, int frameSlot = -1);
+
+  public:
+    MetalEngine(id<MTLDevice> device, NSString *resources, unsigned particles);
+    void setCount(unsigned particles);
+    void reset() { needsSeed = true; }
+    double render(const World &w, unsigned ticks, Tex target, id<MTLDrawable> drawable = nil);
+    unsigned count() const { return n; }
+    size_t triangleCount() const { return mesh.vertices.size() / 3; }
+    std::vector<F> sampleDrops();
+    std::vector<uint16_t> readGas();
+    Tex offscreen(int width, int height);
+};
+} // namespace tl
