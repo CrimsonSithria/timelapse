@@ -100,27 +100,40 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
     };
     tone = pipeline(@"fullscreen", @"finish", false);
     spray = pipeline(@"waterPoint", @"spray", true);
-    {
-        RadianceMap panorama(
-            [resources stringByAppendingPathComponent:@"cape_hill_4k.hdr"].fileSystemRepresentation);
+    auto loadSky = [&](NSString *name, Tex __strong &image, bool dusk) {
+        RadianceMap panorama([resources stringByAppendingPathComponent:name].fileSystemRepresentation);
+        if (dusk) {
+            // Align the brighter break in the storm clouds with the key light.
+            for (unsigned y = 0; y < panorama.h; y++) {
+                auto row = panorama.pixels.begin() + y * panorama.w;
+                std::rotate(row, row + 464, row + panorama.w);
+            }
+            for (auto &p : panorama.pixels) {
+                p.r *= .084f;
+                p.g *= .169f;
+                p.b *= .246f;
+            }
+        }
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                        width:panorama.w
                                                                       height:panorama.h
                                                                    mipmapped:YES];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead;
-        env = [dev newTextureWithDescriptor:desc];
-        require(env != nil, @"Cannot allocate HDR environment");
-        [env replaceRegion:MTLRegionMake2D(0, 0, panorama.w, panorama.h)
-               mipmapLevel:0
-                 withBytes:panorama.pixels.data()
-               bytesPerRow:panorama.w * sizeof(RadianceMap::Texel)];
+        image = [dev newTextureWithDescriptor:desc];
+        require(image != nil, @"Cannot allocate HDR environment");
+        [image replaceRegion:MTLRegionMake2D(0, 0, panorama.w, panorama.h)
+                 mipmapLevel:0
+                   withBytes:panorama.pixels.data()
+                 bytesPerRow:panorama.w * sizeof(RadianceMap::Texel)];
         Cmd cmd = [queue commandBuffer];
         auto copy = [cmd blitCommandEncoder];
-        [copy generateMipmapsForTexture:env];
+        [copy generateMipmapsForTexture:image];
         [copy endEncoding];
         waitFor(cmd);
-    }
+    };
+    loadSky(@"cape_hill_4k.hdr", env, false);
+    loadSky(@"ocean_view_lookout_4k.hdr", storm, true);
     MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
     unsigned slot = 0;
     for (NSString *material in @[ @"weathered_brown_planks", @"rusty_iron_02" ]) {
@@ -187,7 +200,7 @@ MetalEngine::MetalEngine(id<MTLDevice> device, NSString *resources) : dev(device
                    withBytes:noise.data()
                  bytesPerRow:side
                bytesPerImage:side * side];
-    ages = texture(MTLPixelFormatR32Float, SEA_SIDE, SEA_SIDE);
+    ages = texture(MTLPixelFormatRG32Float, SEA_SIDE, SEA_SIDE);
     auto volume = [&](MTLPixelFormat fmt) { return texture(fmt, FIRE_X, FIRE_Y, FIRE_Z); };
     for (int i = 0; i < 2; i++) {
         foam[i] = texture(MTLPixelFormatRG16Float, WATER_X, WATER_Y, WATER_Z);
@@ -253,7 +266,7 @@ void MetalEngine::simulate(Cmd cmd, int ticks) {
     V offset = frame.fire.xyz + V{0, 3.54f, 0} - frame.eye.xyz;
     float z = dot(offset, frame.forward.xyz);
     float edge = frame.forward.w;
-    bool heat = z >= -4.94f &&
+    bool heat = frame.signal.w < 0 && z >= -4.94f &&
                 simd_length(offset - z * frame.forward.xyz) * edge - z * sqrtf(1 - edge * edge) < 4.94f;
     frame.count.y = 1;
     // Interpolate the moving collision hull for each 120 Hz fluid step.
@@ -339,7 +352,7 @@ void MetalEngine::draw(Cmd cmd, Tex target) {
     [e setAccelerationStructure:acceleration atBufferIndex:0];
     [e setBuffer:triangles offset:0 atIndex:1];
     [e setBytes:&frame length:sizeof(frame) atIndex:2];
-    [e setTexture:env atIndex:0];
+    [e setTexture:(frame.signal.w >= 0 ? storm : env) atIndex:0];
     [e setTexture:field atIndex:1];
     [e setTexture:gas[pass] atIndex:2];
     [e setTexture:ages atIndex:3];
@@ -386,6 +399,7 @@ double MetalEngine::render(const World &w, unsigned ticks, Tex target, id<MTLDra
              vec(axes.columns[2], 0),
              {},
              {},
+             vec(beacon, w.boat ? w.charge : -1.f),
              {n, 0, std::max(1u, n / 870000u), unsigned(target.height)}};
     if (!hdr || hdr.width != target.width || hdr.height != target.height)
         hdr = texture(MTLPixelFormatRGBA16Float, (int)target.width, (int)target.height);

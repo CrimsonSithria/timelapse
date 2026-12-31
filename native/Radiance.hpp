@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace tl {
-// Decode the scanline-RLE RGBE layout used by our single bundled environment.
+// Decode the scanline-RLE RGBE layout used by the bundled environments.
 // This preserves linear radiance through sky lighting, specular and the HDR resolve.
 struct RadianceMap {
     struct Texel {
@@ -25,7 +25,7 @@ struct RadianceMap {
             rgbe |= line == "FORMAT=32-bit_rle_rgbe";
         if (!rgbe || !std::getline(file, line) || sscanf(line.c_str(), "-Y %u +X %u", &h, &w) != 2 ||
             w != 4096 || h != 2048)
-            throw std::runtime_error("Invalid Cape Hill HDR panorama");
+            throw std::runtime_error("Invalid coastal HDR panorama");
         auto byte = [&]() {
             int a = file.get();
             if (a < 0)

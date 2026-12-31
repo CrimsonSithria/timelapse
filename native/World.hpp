@@ -14,6 +14,8 @@ using Q = simd_quatf;
 constexpr float pi = 3.141592654f;
 constexpr float tick = 1.f / 120.f;
 constexpr int sandN = 72;
+constexpr int stormRun = 3;
+constexpr V beacon{5.12f, 2.53f, -6.45f};
 constexpr V fireBase{5.45f, .65f, -5.f};
 inline float sat(float f) {
     return std::clamp(f, 0.f, 1.f);
@@ -76,7 +78,11 @@ struct World {
     std::array<float, 10> gulls{};
     std::array<float, sandN * sandN> dents{};
     int lastFoot = -1;
-    bool sandbox = false;
+    bool sandbox = false, boat = false;
+    float charge = 0;
+    int level() const { return boat ? stormRun : mission; }
+    bool signaling() const { return boat && charge < 1; }
+    V wheelhouse() const { return plane + simd_act(orientation(), V{0, 2.07f, 0}); }
     void reset(int index);
     void run();
     void pose();
@@ -87,7 +93,9 @@ struct World {
     int goal() const;
     V target() const;
     float sand(float x, float z) const;
-    float progress() const { return sat((plane.x - .25f) / 28.75f); }
+    float progress() const {
+        return boat ? .23f * charge + .77f * sat((plane.x + .5f) / 24.f) : sat((plane.x - .25f) / 28.75f);
+    }
     static V reedRoot(int i);
     static V gull(int i, float t);
 };
@@ -99,13 +107,13 @@ static_assert(sizeof(Vertex) == 64);
 struct Frame {
     F eye, forward, right, up, fire, plane;
     F longitudinal, vertical, lateral;
-    F motion, spin;
+    F motion, spin, signal;
     simd_uint4 count;
 };
-static_assert(sizeof(Frame) == 192);
+static_assert(sizeof(Frame) == 208);
 
 struct Geometry {
-    std::vector<Vertex> vertices, otter, propeller, crate;
+    std::vector<Vertex> vertices, otter, propeller, crate, launch;
     size_t staticVertices = 0;
     void load(const std::string &resources);
     void build(const World &w);

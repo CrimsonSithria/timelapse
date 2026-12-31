@@ -104,8 +104,59 @@ float3 reflected(primitive_acceleration_structure scene, device const Vertex *v,
         return worldLight(dir, env, lod);
     return bounceLight(h, maps, lod);
 }
+// Painted fleet number, in the local plane of each wheelhouse side.
+float fleetNumber(float2 p) {
+    float2 radius = abs(p - float2(.094f, .14f)) - float2(.065f, .101f);
+    float oval = length(max(radius, 0.f)) + min(max(radius.x, radius.y), 0.f);
+    float zero = abs(oval - .005f) - .021f;
+    float seven = min(max(abs(p.x - .331f) - .095f, abs(p.y - .256f) - .022f),
+                      max(abs(p.x - .29f - .43f * p.y) - .025f, abs(p.y - .127f) - .117f));
+    return 1.f - smoothstep(-.005f, .005f, min(zero, seven));
+}
+float3 channelLight(constant Frame &f) {
+    return f.signal.w < 1.f ? float3(1, .029, .003) : float3(.02f, 1.f, .27f);
+}
+float halo(float3 o, float3 d, float limit, float3 lamp, float radius) {
+    float3 v = lamp - o;
+    float along = dot(v, d);
+    if (along < 0 || along > limit + radius * 1.21f)
+        return 0;
+    float3 offset = v - d * along;
+    float r = dot(offset, offset) / (radius * radius);
+    return exp(-r * .87f) + .146f * exp(-r * .049f);
+}
+float3 launchLamps(float3 o, float3 d, float limit, constant Frame &f) {
+    float3x3 axes(f.longitudinal.xyz, f.vertical.xyz, f.lateral.xyz);
+    float3 deck = f.plane.xyz;
+    float3 lamp = deck + axes * float3(1.59f, 3.56f, 0);
+    float3 search = normalize(axes * float3(1, -.34f, .25f));
+    float3 c = channelLight(f) * halo(o, d, limit, f.signal.xyz, .224f) * (.81f + .32f * f.signal.w);
+    c += float3(1, .32f, .026f) * halo(o, d, limit, deck + axes * float3(-.82f, 4.43f, .896f), .23f) * 2.3f;
+    c += float3(.82f, .91f, 1) * halo(o, d, limit, lamp, .29f) * 1.82f;
+    c +=
+        float3(.19f, .84f, .61f) * halo(o, d, limit, deck + axes * float3(1.17f, 3.4f, 1.13f), .113f) * 1.12f;
+    // Integrate the finite searchlight cone through sea mist. Intersect
+    // only the segment in front of the first visible surface.
+    float2 hit = interval(o, d, lamp + float3(-2, -7, -4), lamp + float3(15, 2, 14));
+    float end = min(hit.y, limit);
+    float light = 0;
+    if (end > hit.x) {
+        float step = (end - hit.x) / 28.f;
+        for (int i = 0; i < 28; ++i) {
+            float3 v = o - lamp + d * (hit.x + (i + .5f) * step);
+            float z = dot(v, search);
+            float3 edge = v - search * z;
+            float radius = .192f + .102f * max(0.f, z);
+            float cone = exp(-1.58f * dot(edge, edge) / sq(radius));
+            light += step * cone * smoothstep(0.f, .26f, z) / (1.f + .143f * z * z);
+        }
+    }
+    return c + float3(.951f, .859f, .67f) * light * .315f;
+}
 float3 fireRay(float3 o, float3 d, float limit, texture3d<half> gas, constant Frame &f,
                thread float &transmit) {
+    if (f.signal.w >= 0)
+        return launchLamps(o, d, limit, f);
     float3 lo = flameMin(f);
     float2 range = interval(o, d, lo, lo + fireSize);
     float3 total = 0;
@@ -212,12 +263,24 @@ float3 liquid(float3 p, float3 d, float3 n, float foam, bool breaker, primitive_
     if (sub.mat.w >= 0)
         base = mix(base, bounceLight(sub, maps, 1.42f), through);
     float3 c = mix(base, refl, fres);
+    if (f.signal.w >= 0) {
+        float3 mark = f.signal.xyz - p;
+        float3 lens = f.plane.xyz + f.longitudinal.xyz * 1.59f + f.vertical.xyz * 3.56f - p;
+        c += channelLight(f) * (.52f + f.signal.w) *
+             (.023f + 5.2f * powr(saturate(dot(normalize(mark), r)), 93.f)) / (1 + dot(mark, mark) * .073f);
+        c += float3(1, .82f, .54f) * (.02f + 5.6f * powr(saturate(dot(normalize(lens), r)), 114.f)) /
+             (1 + dot(lens, lens) * .12f);
+    }
     float spec = powr(saturate(dot(r, sunDir)), 1450.f) * 7.1f + .25f * powr(saturate(dot(r, sunDir)), 158.f);
     if (lit)
         c += sunlight * spec;
     float3 bubbles = float3(.297, .392, .44) * (.64f + .32f * n.y);
     if (lit)
         bubbles += sunlight * (.18f + .44f * saturate(dot(n, sunDir))) * exp(-thickness * 1.6f);
+    if (f.signal.w >= 0) {
+        bubbles *= float3(.47f, .6f, .72f);
+        c *= float3(.59f, .82f, .83f);
+    }
     c = mix(c, bubbles, foam);
     return c + localRate(p, f) * (float3(.070, .112, .127) + foam * .34f);
 }
@@ -410,6 +473,13 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float foamNoise = .39f * a + .48f * b + .24f * c;
             froth = smoothstep(.692f - .159f * wash, .814f - .115f * wash, foamNoise) * (.09f + .58f * wash);
             froth += (.043f + .33f * smoothstep(.47f, .68f, b)) * wash;
+            if (f.signal.w >= 0) {
+                float2 offset = (float2(a, b) - .5f) * 1.16f;
+                float wake = clockMap.sample(smooth3, (xz + offset) / 96 + .5f).y;
+                float streak = smoothstep(.33f, .71f, .46f * foamNoise + .54f * c);
+                froth = saturate(froth + wake * (.24f + .78f * streak));
+                n = normalize(n + float3(offset.x, .21f, offset.y) * wake);
+            }
         }
         c = liquid(p, d, n, froth, breaker, scene, vs, env, field, gas, maps, f);
     } else if (hit.mat.w < 0)
@@ -419,6 +489,32 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
         int kind = int(hit.mat.w);
         float3 model = hit.model;
         float rough = .52f, metal = 0;
+        bool marine = kind >= 22 && kind <= 25;
+        if (marine) {
+            // Salt streaks and fine scratches follow the moving hull.
+            float beads = fractal(model * float3(21.2f, 5.9f, 19.6f));
+            float dirt = fractal(model * float3(3.76f, 12.6f, 3.71f));
+            float chips = noise3(model * 96.3f);
+            float seal = kind == 23 ? 1.f : 0.f;
+            rough = kind == 25 ? .143f : kind == 24 ? .075f : .114f + .174f * beads + .17f * seal;
+            metal = kind == 25 ? .94f : kind == 22 ? .153f : .015f;
+            // Contrasting diagonal rescue flashes on the bow.
+            if (kind == 22 && model.y < 1.32f && abs(model.z) > 1.11f && model.x > 1.6f) {
+                float slash = model.x - .53f * model.y;
+                if (slash > 1.9f && slash < 2.94f)
+                    col =
+                        slash < 2.05f || slash > 2.8f ? float3(.86f, .82f, .69f) : float3(.93f, .076f, .019f);
+            }
+            if (kind == 22 && abs(model.z) > 1.19f && abs(model.z) < 1.32f && model.y > 1.18f &&
+                model.y < 1.76f) {
+                float2 uv = float2(model.x * sign(model.z) + .37f, model.y - 1.25f) / 1.57f;
+                col = mix(col, float3(.93f, .94f, .89f), fleetNumber(uv));
+            }
+            float wear = smoothstep(.6f, .82f, .37f * beads + .42f * dirt + .21f * chips);
+            col *= .76f + .36f * chips + .18f * dirt - .28f * wear;
+            float3 wrinkle = float3(beads - .5f, chips - .5f, dirt - .5f);
+            n = normalize(n + wrinkle * (kind == 24 ? .065f : .111f));
+        }
         bool scanned = kind >= 10 && kind <= 12;
         bool aircraft = kind >= 13 && kind <= 18;
         constexpr sampler assets(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
@@ -549,18 +645,28 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             float3 delta = f.fire.xyz + float3(0, 1.32, 0) - p;
             float3 fireLight =
                 float3(11, 2.55, .27) * saturate(dot(normalize(delta), n)) / (1 + dot(delta, delta));
+            if (f.signal.w >= 0) {
+                delta = f.signal.xyz - p;
+                fireLight = channelLight(f) * (1.8f + f.signal.w) * saturate(dot(n, normalize(delta))) /
+                            (1 + dot(delta, delta));
+                if (marine) {
+                    float3 overhead = float3(1.59f, 3.48f, 1.2f * sign(model.z)) - model;
+                    float warm = .28f / (.4f + dot(overhead, overhead));
+                    light += float3(.111f, .139f, .162f) + float3(1, .62f, .28f) * warm;
+                }
+            }
             light += fireLight;
             float spot = localRate(p, f) * exp(-mist * 1.32f);
             if (kind != 6)
                 light += float3(3.1, 2.73, 2.15) * spot * (.24f + .76f * saturate(-dot(n, d))) /
                          (1 + dist * dist * .004f);
-            float3 direct = sunlight * ndl * 2.08f;
+            float3 direct = (f.signal.w >= 0 ? float3(.58f, .72f, .89f) : sunlight * 2.08f) * ndl;
             float3 f0 = mix(float3(.039f), col, metal);
-            rough = scanned || aircraft ? rough
-                    : kind == 2         ? .102f
-                    : kind == 1         ? .126f + .243f * rough
-                    : kind == 6         ? .247f + .32f * rough
-                                        : max(.42f, rough);
+            rough = scanned || aircraft || marine ? rough
+                    : kind == 2                   ? .102f
+                    : kind == 1                   ? .126f + .243f * rough
+                    : kind == 6                   ? .247f + .32f * rough
+                                                  : max(.42f, rough);
             if (kind == 6)
                 f0 = mix(float3(.068f), col, .43f);
             c = col * (light + direct) * (1.f - .61f * metal);
@@ -573,15 +679,20 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
                         maps[int(inside.mat.w) + 1].sample(assets, inside.model.xy, level(1.f)).rgb * .43f;
                 c = .52f * col + interior * float3(.178, .236, .245);
             }
-            if (kind == 1 || kind == 2 || kind == 6 || aircraft || scanned) {
-                float3 F = fresnel(kind == 2 ? float3(.117f) : f0, -dot(n, d));
+            if (kind == 1 || kind == 2 || kind == 6 || aircraft || scanned || marine) {
+                float3 F = fresnel(kind == 24 ? float3(.29f) : kind == 2 ? float3(.117f) : f0, -dot(n, d));
                 float3 spec = reflected(scene, vs, p + .016f * n, r, env, maps, rough * 9.5f);
                 if (kind == 2) {
                     // A slightly curved, wet pane scatters the horizon at its edges.
                     float wet = fractal(float3(model.xy * 224.f, model.z * .74f));
                     spec *= .76f + .41f * wet;
                 }
-                if (aircraft || kind == 2) {
+                if (kind == 24) {
+                    float glare = smoothstep(.38f, .68f, fractal(model * float3(4, 2, 4)));
+                    c += float3(.153f, .061f, .008f) * glare;
+                    spec *= .42f + .6f * glare;
+                }
+                if (aircraft || kind == 2 || marine) {
                     float rim = fifth(saturate(1 + dot(n, d)));
                     float edge = saturate(dot(n, sunDir) + .24f);
                     c += sunlight * rim * edge * (.52f + .48f * ao);
@@ -592,7 +703,14 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
             }
         }
     }
-    if (dist < 159) {
+    if (f.signal.w >= 0) {
+        if (dist > 159)
+            c *= float3(.36f, .46f, .51f);
+        else if (hit.mat.w != 4 || sea || breaker)
+            c *= float3(.86f, .93f, 1.04f);
+        float fog = 1 - exp(-.012f * max(0.f, dist - 7.f));
+        c = mix(c, float3(.062f, .102f, .144f), fog * .52f);
+    } else if (dist < 159) {
         float haze = 1 - exp(-max(0.f, dist - 5) * .0038f);
         c = mix(c,
                 mix(float3(.212, .302, .392), float3(.79, .513, .316), powr(saturate(dot(d, sunDir)), 12.f)),
@@ -601,11 +719,14 @@ kernel void traceScene(primitive_acceleration_structure scene [[buffer(0)]],
     if (mist > .0001f) {
         float sun = powr(saturate(dot(d, sunDir)), 8.f);
         float3 cloud = float3(.172f, .209f, .235f) + sunlight * (.116f + .63f * sun) * sunMist / mist;
+        if (f.signal.w >= 0)
+            cloud *= float3(.49f, .64f, .81f);
         cloud +=
             f.eye.w * float3(.38f, .33f, .28f) * smoothstep(f.forward.w, f.fire.w, dot(d, f.forward.xyz));
         c = mix(c, cloud, 1.f - exp(-mist));
     }
-    c += sunlight * .087f * exp(-9.f * length(d - sunDir));
+    if (f.signal.w < 0)
+        c += sunlight * .087f * exp(-9.f * length(d - sunDir));
     float transmission = 1;
     float3 emitted = fireRay(o, d, dist, gas, f, transmission);
     c = emitted + transmission * c;
@@ -688,6 +809,8 @@ vertex Drop waterPoint(uint id [[vertex_id]], device const Particle *ps [[buffer
     float shadow = float(phases.sample(border3, q + sunDir * .67f / waterBox, level(0)).x);
     float sparkle = (.29f + .88f * sun) * exp(-2.76f * shadow) * (.19f + 4.12f * powr(random01(state), 6.f));
     float gain = .217f + sparkle + light * .69f;
+    if (f.signal.w >= 0)
+        gain *= .59f;
     float alpha = dispersed * (a.p.w >= 2.f ? .87f : .71f) * min(1.f, size) / (1.f + 2.18f * mass.y);
     float2 glint = float2(dot(sunDir, f.right.xyz), -dot(sunDir, f.up.xyz));
     return {p,     diameter, length(d), gain,

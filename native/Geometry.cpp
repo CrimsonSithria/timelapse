@@ -122,6 +122,236 @@ struct Builder {
             *out++ = {vec(p, 1), vec(n, 0), v.material, v.local};
         }
     }
+    // Hull stations and deck fittings are built once in metres, in the
+    // same local frame as the boat collision surfaces in Sim.metal.
+    void rescueLaunch() {
+        const F shell = paint(0xee4c0f, 22), bottom = paint(0x832920, 22), hull = paint(0x102b3a, 22);
+        const F chine = paint(0x181c21, 23), glass = paint(0x0f2832, 24), trim = paint(0xdedbcd, 22);
+        const F alloy = paint(0x9cadb8, 25), seal = paint(0x101418, 23), lamp = paint(0xffecb6, 4);
+        auto shape = [](float u) {
+            float a = sat((u - .48f) / .52f);
+            return (1.81f + .11f * sinf(u * pi)) * (1.f - .985f * powf(a, 2.45f));
+        };
+        auto waterline = [](float u) { return .98f + .53f * powf(u, 4.5f); };
+        auto gunwale = [&](float u, float side, float y = 0.f) {
+            return V{-5.14f + 10.52f * u, waterline(u) + y, side * shape(u)};
+        };
+        for (float side : {-1.f, 1.f}) {
+            auto station = [&](float u) {
+                V a = gunwale(u, side);
+                float z = a.z, y = a.y;
+                float keel = -.85f + 1.82f * powf(u, 6.f);
+                return std::array<V, 10>{V{a.x - .56f * u, keel, 0},
+                                         V{a.x - .38f * u, keel * .58f + .13f * y, .68f * z},
+                                         V{a.x - .25f * u, keel * .31f + .24f * y, .87f * z},
+                                         V{a.x - .22f * u, keel * .25f + .29f * y, .93f * z},
+                                         V{a.x - .15f * u, keel * .18f + .4f * y, .935f * z},
+                                         V{a.x - .06f * u, .77f * y, z},
+                                         a,
+                                         a - .09f * side * Z,
+                                         a - .14f * side * Z - .105f * Y,
+                                         V{a.x, a.y - .105f, 0}};
+            };
+            F sections[] = {bottom, bottom, trim, hull, hull, shell, chine, shell, iron};
+            auto prev = station(0);
+            V center{-5.14f, .06f, 0};
+            for (size_t j = 1; j < prev.size(); ++j)
+                tri(center, prev[j - 1], prev[j], hull);
+            for (int i = 1; i <= 72; ++i) {
+                float u = float(i) / 72, v = float(i - 1) / 72;
+                auto next = station(u);
+                for (size_t j = 1; j < prev.size(); ++j)
+                    quad(prev[j - 1], prev[j], next[j], next[j - 1], sections[j - 1]);
+                for (float h : {-.26f, -.058f}) {
+                    V a = gunwale(v, side, h), b = gunwale(u, side, h);
+                    tube(a, b, h < -.12f ? .113f : .072f, chine, -1, 12, false);
+                }
+                for (float h : {.31f, .66f}) {
+                    auto rail = [&](float w) {
+                        V a = gunwale(w, side, h);
+                        a.z *= .91f;
+                        return a;
+                    };
+                    tube(rail(v), rail(u), .022f, alloy, -1, 8, false);
+                    if (i % 6 == 0) {
+                        V a = rail(u);
+                        tube(a - .74f * Y, a, .026f, alloy);
+                        tube(a - .68f * Y, a - .6f * Y, .053f, steel);
+                    }
+                }
+                if (i % 3 == 0) {
+                    V a = gunwale(u, side, -.26f);
+                    tube(a, a + side * .125f * Z, .027f, alloy, -1, 8);
+                }
+                prev = next;
+            }
+            for (float x : {-4.56f, -3.37f, 2.32f, 3.28f}) {
+                V a = gunwale((x + 5.14f) / 10.52f, side, .024f) - .21f * side * Z;
+                tube(a, a + .093f * Y, .045f, steel);
+                tube(a - .14f * X + .093f * Y, a + .14f * X + .093f * Y, .032f, alloy);
+            }
+            // Cabin sides. Each pane has an independent gasket, metal
+            // surround, sill and fasteners in the sloped cabin wall.
+            auto sidewall = [&](float x, float y, float out = 0.f) {
+                return V{x, y, side * (1.317f - .101f * (y - 1.f) + out)};
+            };
+            auto panel = [&](float x0, float x1, float y0, float y1, float out, F mat) {
+                quad(sidewall(x0, y0, out), sidewall(x1, y0, out), sidewall(x1, y1, out),
+                     sidewall(x0, y1, out), mat);
+            };
+            panel(-2.84f, 1.47f, .86f, 3.06f, 0, shell);
+            panel(-2.84f, 1.47f, 1.07f, 1.146f, .01f, trim);
+            panel(-2.74f, 1.41f, 1.79f, 1.844f, .015f, seal);
+            for (int i = 0; i < 4; ++i) {
+                float l = -2.7f + i * 1.036f, r = l + .958f;
+                panel(l, r, 1.944f, 2.94f, .012f, seal);
+                panel(l + .037f, r - .037f, 1.99f, 2.89f, .024f, alloy);
+                panel(l + .056f, r - .056f, 2.016f, 2.865f, .037f, glass);
+                for (float x : {l + .024f, r - .024f})
+                    for (float y : {1.985f, 2.87f}) {
+                        V p = sidewall(x, y, .024f);
+                        tube(p, p + side * .016f * Z, .019f, alloy, -1, 6);
+                    }
+            }
+            auto front = [&](float z, float y, float off = 0.f) {
+                return V{1.47f + .215f * (y - 1.87f) + off, y, z};
+            };
+            quad(sidewall(1.47f, 1.87f), sidewall(1.47f, 3.06f), front(side * 1.11f, 3.06f),
+                 front(side * 1.224f, 1.87f), shell);
+            auto windscreen = [&](float l, float r, float down, float up, float off, F m) {
+                quad(front(l * side, down, off), front(r * side, down, off), front(r * side, up, off),
+                     front(l * side, up, off), m);
+            };
+            windscreen(0, 1.14f, 1.87f, 3.06f, .002f, shell);
+            windscreen(.027f, 1.072f, 1.935f, 2.962f, .011f, seal);
+            windscreen(.086f, 1.029f, 1.976f, 2.912f, .025f, glass);
+            tube(front(side * .62f, 2.95f, .051f), front(side * .415f, 2.39f, .057f), .017f, seal);
+            tube(front(side * .18f, 2.18f, .07f), front(side * .76f, 2.54f, .07f), .021f, chine);
+            for (float x : {-2.61f, 1.29f}) {
+                V p = sidewall(x, 1.24f, .112f);
+                tube(p, p + .55f * Y, .022f, steel);
+                for (float y : {0.f, .55f})
+                    tube(p + y * Y, p + y * Y - side * .17f * Z, .023f, alloy);
+            }
+            V a{1.17f, 3.26f, 1.12f * side};
+            box(a, {.231f, .122f, .104f}, seal);
+            tube(a + .1f * Y, a + .18f * Y, .088f, paint(side > 0 ? 0x25f486 : 0xff2411, 4));
+            // Lifering, reflective bands and grab line on the back bulkhead.
+            V centerRing{-2.96f, 1.49f, side * .735f};
+            for (int k = 0; k < 36; k++) {
+                auto ring = [&](int j, float r) {
+                    return centerRing + r * (cosf(j * pi / 18) * Y + sinf(j * pi / 18) * Z);
+                };
+                tube(ring(k, .361f), ring(k + 1, .361f), .079f, k % 9 < 2 ? trim : shell, -1, 10, false);
+                tube(ring(k, .458f), ring(k + 1, .458f), .013f, trim, -1, 6, false);
+            }
+            for (float x : {-2.68f, 1.56f}) {
+                V a{x, 3.27f, side * .98f};
+                box(a, {.16f, .076f, .135f}, seal);
+                box(a + X * .164f, {.009f, .051f, .108f}, lamp);
+            }
+            // Tie rubber fenders under the guard rail. End caps and the
+            // knot use different materials to pick up highlights in spray.
+            for (float x : {-3.63f, -1.94f, 1.27f}) {
+                V a = gunwale((x + 5.14f) / 10.52f, side, .55f);
+                V hang = a + V{.105f, -.38f, side * .209f};
+                tube(a - .09f * side * Z, hang, .019f, trim);
+                tube(a - .09f * side * Z, hang - .06f * X, .016f, trim);
+                tube(hang, hang - .112f * Y, .052f, chine, .156f, 16);
+                tube(hang - .112f * Y, hang - .602f * Y, .156f, chine, -1, 16);
+                tube(hang - .599f * Y, hang - .694f * Y, .156f, chine, .061f, 16);
+                for (int j = 0; j < 9; j++) {
+                    V rib = hang - (.118f + .059f * j) * Y;
+                    tube(rib, rib - .013f * Y, .16f, seal, -1, 16, false);
+                }
+            }
+            // VHF aerials and diagonal mast stays.
+            tube(V{-1.72f, 3.24f, side * .89f}, V{-.79f, 4.84f, 0}, .037f, steel);
+            tube(V{-1.62f, 3.26f, side * .63f}, V{-2.18f, 5.76f, side * .75f}, .021f, navy, .009f);
+            V tip{-.82f, 4.19f, side * .896f};
+            tube(tip, tip + .16f * Y, .095f, black);
+            tube(tip + .16f * Y, tip + .31f * Y, .081f, amber);
+            tube(tip + .31f * Y, tip + .339f * Y, .09f, black);
+        }
+        box({-.685f, 1.37f, 0}, {2.145f, .514f, 1.201f}, shell);
+        box({-2.799f, 2.35f, 0}, {.043f, .739f, 1.137f}, shell);
+        // Aft weather door, framed windows and a transom grab rail.
+        box({-2.866f, 1.94f, 0}, {.024f, .986f, .345f}, seal);
+        box({-2.897f, 1.94f, 0}, {.017f, .96f, .312f}, shell);
+        for (float z : {-.743f, 0.f, .743f}) {
+            float width = z == 0 ? .251f : .31f;
+            box({-2.926f, 2.462f, z}, {.014f, .373f, width}, seal);
+            box({-2.942f, 2.462f, z}, {.009f, .34f, width - .034f}, glass);
+        }
+        tube({-2.976f, 1.95f, .08f}, {-2.976f, 1.95f, .26f}, .025f, alloy);
+        for (float z : {-1.45f, -.48f, .48f, 1.45f}) {
+            tube({-5.07f, .98f, z}, {-5.07f, 1.56f, z}, .033f, steel);
+        }
+        tube({-5.07f, 1.56f, -1.66f}, {-5.07f, 1.56f, 1.66f}, .032f, steel);
+        box({-.47f, 3.075f, 0}, {2.38f, .058f, 1.279f}, seal);
+        box({-.47f, 3.164f, 0}, {2.406f, .056f, 1.3f}, shell);
+        box({-.47f, 3.222f, 0}, {2.31f, .027f, 1.209f}, trim);
+        tube({-.61f, 3.23f, 0}, {-.95f, 5.51f, 0}, .087f, steel, .045f);
+        tube({-.82f, 4.19f, -1}, {-.82f, 4.19f, 1}, .036f, alloy);
+        tube({-.95f, 5.51f, 0}, {-.95f, 5.664f, 0}, .065f, lamp);
+        tube({.13f, 3.24f, 0}, {.13f, 3.69f, 0}, .204f, alloy);
+        tube({.13f, 3.62f, 0}, {.13f, 3.812f, 0}, .41f, trim, .383f, 32);
+        tube({.13f, 3.71f, 0}, {.13f, 3.732f, 0}, .406f, seal, -1, 32);
+        tube({.13f, 3.812f, 0}, {.13f, 3.926f, 0}, .383f, trim, .203f, 32);
+        tube({1.34f, 3.24f, 0}, {1.34f, 3.55f, 0}, .131f, seal);
+        tube({1.12f, 3.56f, 0}, {1.58f, 3.56f, 0}, .162f, alloy, .228f, 24);
+        tube({1.58f, 3.56f, 0}, {1.59f, 3.56f, 0}, .196f, lamp, -1, 24);
+        for (float x : {2.2f, 3.33f}) {
+            float y = waterline((x + 5.14f) / 10.52f);
+            box({x, y, 0}, {.42f, .11f, .63f}, seal);
+            box({x, y + .11f, 0}, {.396f, .027f, .61f}, iron);
+            tube({x, y + .14f, -.21f}, {x, y + .14f, .21f}, .024f, steel);
+        }
+        for (int i = -1; i <= 1; i++) {
+            V engine{-5.37f, .43f, i * .85f};
+            tube(engine - .4f * Y, engine + .34f * Y, .326f, seal, .39f, 24);
+            tube(engine + .34f * Y, engine + .462f * Y, .39f, seal, .281f, 24);
+            tube(engine + .097f * Y, engine + .173f * Y, .386f, red, -1, 24);
+            tube(engine + .221f * Y, engine + .255f * Y, .388f, trim, -1, 24);
+            tube(engine - .32f * Y, engine - 1.33f * Y, .113f, steel);
+        }
+    }
+    void signalBuoy(float charge) {
+        V base = beacon - beacon.y * Y;
+        F m = paint(0xb12112, 1);
+        tube(base - .35f * Y, base + .42f * Y, .81f, m, .75f, 36);
+        tube(base + .42f * Y, base + .73f * Y, .75f, m, .42f, 36);
+        tube(base + .31f * Y, base + .41f * Y, .783f, black, -1, 36);
+        tube(base + .7f * Y, base + 2.19f * Y, .372f, m, .247f, 24);
+        tube(base + 1.02f * Y, base + 1.254f * Y, .36f, white, .342f, 24);
+        for (int i = 0; i < 8; i++) {
+            float a = pi * .25f * i;
+            V v = cosf(a) * X + sinf(a) * Z;
+            tube(base + .62f * Y + v * .536f, beacon - .26f * Y + v * .301f, .018f, steel);
+        }
+        tube(beacon - .37f * Y, beacon - .19f * Y, .345f, navy, -1, 24);
+        tube(beacon - .19f * Y, beacon + .157f * Y, .22f, paint(charge < 1 ? 0xff1c08 : 0x2dff83, 4), -1, 24);
+        tube(beacon + .157f * Y, beacon + .235f * Y, .286f, black, .24f, 24);
+        for (int j = -3; j <= 3; ++j) {
+            V p = beacon + j * .045f * Y;
+            tube(p, p + .013f * Y, .231f, iron, -1, 32);
+        }
+        for (float h : {.11f, .266f, .46f, .72f, 1.f, 1.296f, 2.07f}) {
+            float r = h < .45f   ? .836f
+                      : h < .7f  ? .732f
+                      : h < .9f  ? .435f
+                      : h < 1.2f ? .377f
+                      : h < 1.5f ? .352f
+                                 : .314f;
+            tube(base + h * Y, base + (h + .029f) * Y, r, h < .46f ? black : iron, -1, 32);
+        }
+        for (int j = 0; j < 20; ++j) {
+            V n = cosf(j * pi / 10) * X + sinf(j * pi / 10) * Z;
+            V a = base + .52f * Y + .696f * n;
+            tube(a - n * .072f, a, .024f, steel, -1, 8);
+        }
+        tube(beacon + .234f * Y, beacon + .86f * Y, .02f, steel);
+    }
     void aircraft(const World &w, const Geometry &assets) {
         Q rotation = w.orientation();
         V scale{.88f, .88f, .88f};
@@ -166,6 +396,8 @@ struct Builder {
             box(V{0, .75f, .32f + j * .4f}, V{3.28f, .11f, .193f}, wood);
         for (float x : {-3.17f, 3.17f}) {
             for (int j = 0; j <= 3; j++) {
+                if (w.boat && x > 0 && j == 0)
+                    continue;
                 V a{x, 0, .42f + 2.64f * j};
                 tube(a - Y, a + 1.92f * Y, .168f, wood);
                 tube(a + 1.77f * Y, a + 1.95f * Y, .183f, iron);
@@ -229,24 +461,30 @@ struct Builder {
         }
         for (int i = 0; i < w.mission; i++)
             crane(w.cargo[i].p);
-        box(fireBase - .51f * Y, V{1.48f, .49f, 1.19f}, navy);
-        for (int i = -4; i <= 4; i++)
-            box(fireBase - .088f * Y + .267f * i * Z, V{1.5f, .094f, .129f}, wood);
-        for (float k : {-1.f, 1.f}) {
-            for (float h : {-.31f, -.1f})
-                box(fireBase + V{0, h, 1.22f * k}, V{1.54f, .054f, .052f}, iron);
-            V a = fireBase + .63f * k * X;
-            tube(a, a + .83f * Y, .36f, paint(0x9a361d, 1), -1, 32);
-            tube(a + .34f * Y, a + .52f * Y, .361f, paint(0xb4a484, 1), -1, 32);
-            for (float h : {0.f, .224f, .61f, .824f})
-                tube(a + h * Y, a + (h + .031f) * Y, .374f, iron, -1, 32);
-            tube(a + .84f * Y + .21f * Z, a + .88f * Y + .21f * Z, .065f, black);
-            for (int j = -2; j <= 2; j++) {
-                V end = fireBase + V{.69f * j, -.302f, k * 1.285f};
-                tube(end, end + .022f * k * Z, .031f, steel);
+        if (w.boat)
+            signalBuoy(w.charge);
+        else {
+            box(fireBase - .51f * Y, V{1.48f, .49f, 1.19f}, navy);
+            for (int i = -4; i <= 4; i++)
+                box(fireBase - .088f * Y + .267f * i * Z, V{1.5f, .094f, .129f}, wood);
+            for (float k : {-1.f, 1.f}) {
+                for (float h : {-.31f, -.1f})
+                    box(fireBase + V{0, h, 1.22f * k}, V{1.54f, .054f, .052f}, iron);
+                V a = fireBase + .63f * k * X;
+                tube(a, a + .83f * Y, .36f, paint(0x9a361d, 1), -1, 32);
+                tube(a + .34f * Y, a + .52f * Y, .361f, paint(0xb4a484, 1), -1, 32);
+                for (float h : {0.f, .224f, .61f, .824f})
+                    tube(a + h * Y, a + (h + .031f) * Y, .374f, iron, -1, 32);
+                tube(a + .84f * Y + .21f * Z, a + .88f * Y + .21f * Z, .065f, black);
+                for (int j = -2; j <= 2; j++) {
+                    V end = fireBase + V{.69f * j, -.302f, k * 1.285f};
+                    tube(end, end + .022f * k * Z, .031f, steel);
+                }
             }
         }
         for (auto &b : w.debris) {
+            if (w.boat && b.p.x > 0)
+                continue;
             if (b.halfSize.y > .2f) {
                 Q rot = simd_mul(b.q, turn(pi * .5f, Y));
                 V scale{1.35f, 1.35f, 1.35f};
@@ -303,6 +541,8 @@ struct Builder {
 } // namespace
 void Geometry::load(const std::string &resources) {
     vertices.clear();
+    launch.clear();
+    Builder{launch}.rescueLaunch();
     otter.clear();
     propeller.clear();
     auto cliff = readMesh(resources + "/coastal_cliff_02.tlm", 11, 11);
@@ -317,14 +557,17 @@ void Geometry::load(const std::string &resources) {
     b.place(cliff, V{-46, -1.5f, -64}, turn(.43f, Y), V{1.9f, 1.34f, 2.1f});
     b.place(cliff, V{56, -4.8f, -45}, turn(-.92f, Y), V{2.f, 1.5f, 1.95f});
     b.place(rocks, V{-5.91f, -.35f, -6.9f}, turn(.61f, Y), V{1.38f, 1.59f, 1.38f});
-    b.place(rocks, V{7.62f, -.25f, -7.48f}, turn(-1.62f, Y), V{1.14f, 1.38f, 1.14f});
+    b.place(rocks, V{10.72f, -.25f, -5.68f}, turn(-1.62f, Y), V{1.14f, 1.38f, 1.14f});
     b.place(rocks, V{-7.6f, -.47f, 8.4f}, turn(1.81f, Y), V{1.67f, 2.f, 1.67f});
     staticVertices = vertices.size();
 }
 void Geometry::build(const World &w) {
     vertices.resize(staticVertices);
     Builder b{vertices};
-    b.aircraft(w, *this);
+    if (w.boat)
+        b.place(launch, w.plane, w.orientation(), V{1, 1, 1});
+    else
+        b.aircraft(w, *this);
     b.harbor(w, *this);
     b.flashlight(w.beam);
 }

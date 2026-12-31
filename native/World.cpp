@@ -59,6 +59,17 @@ static float channel(float x) {
     return -10.5f + 2.7f * sinf((x - .25f) * .245f);
 }
 void World::pose() {
+    if (boat) {
+        float t = flight, dx = 3.25f * t + .148f * t * t;
+        float heave = expf(-.39f * t);
+        float bend = sqrtf(sq(dx - 2.f) + 1.f);
+        float z = -11.26f + 1.93f * sinf(.393f * dx) - .275f * (dx - 2.f + bend);
+        plane = {dx - .5f, .19f + .49f * heave * cosf(t * 3.1f) + .125f * sinf(6.1f * t), z};
+        bank = -atanf(.7585f * cosf(.393f * dx) - .275f * (1 + (dx - 2.f) / bend));
+        roll = -.136f * cosf(t * 2.92f) * heave + .062f * sinf(t * 4.137f);
+        climb = .052f + .194f * heave * cosf(t * 2.84f) + .037f * sinf(5.46f * t);
+        return;
+    }
     float t = flight, x = .25f + 2.7f * t + .021f * t * t * t;
     float rise = std::max(0.f, x - 17.f);
     plane = {x, 3.88f + .28f * sinf(t * 1.5f) + rise * rise * .042f,
@@ -69,7 +80,12 @@ void World::pose() {
 }
 void World::reset(int index) {
     *this = World{};
-    mission = std::clamp(index, 0, 2);
+    boat = index == stormRun;
+    mission = boat ? 0 : std::clamp(index, 0, 2);
+    if (boat) {
+        beam.pitch = .033f;
+        beam.eye = {0, 1.89f, 1.28f};
+    }
     beam.orient();
     pose();
     for (int i = 0; i < mission; i++) {
@@ -93,9 +109,9 @@ void World::reset(int index) {
 }
 void World::run() {
     if (phase == Phase::Cleared)
-        reset((mission + 1) % 3);
+        reset(boat ? stormRun : (mission + 1) % 3);
     if (phase == Phase::Impact)
-        reset(mission);
+        reset(level());
     phase = Phase::Running;
 }
 int World::goal() const {
@@ -105,6 +121,8 @@ int World::goal() const {
     return -1;
 }
 V World::target() const {
+    if (boat)
+        return signaling() ? beacon : wheelhouse();
     int g = goal();
     return g < 0 ? plane : cargo[g].p;
 }
@@ -147,7 +165,7 @@ void World::step(Input in) {
                 dents[j * sandN + i] = std::max(dents[j * sandN + i], .075f * expf(-r));
             }
     }
-    beam.eye.y = 1.64f + (shore ? sand(beam.eye.x, beam.eye.z) : .86f);
+    beam.eye.y = (boat ? 1.03f : 1.64f) + (shore ? sand(beam.eye.x, beam.eye.z) : .86f);
     if (!in.light)
         return;
     for (auto &b : debris)
@@ -158,6 +176,20 @@ void World::step(Input in) {
         gulls[i] += tick * beam.rate(gull(i, gulls[i]));
     if (sandbox)
         return;
+    if (boat) {
+        // The launch holds position until the channel light is steady.
+        if (signaling()) {
+            charge = sat(charge + tick * beam.rate(beacon) / 1.18f);
+        } else {
+            flight += tick * std::max(beam.rate(plane), beam.rate(wheelhouse()));
+            pose();
+        }
+        if (plane.x >= 23.5f) {
+            phase = Phase::Cleared;
+            beam.lit = false;
+        }
+        return;
+    }
     V engine = plane + simd_act(orientation(), V{3.41f, 0, 0});
     flight += tick * std::max(beam.rate(plane), beam.rate(engine));
     pose();

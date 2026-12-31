@@ -1,5 +1,9 @@
 # Timelapse native asset credits
 
+## Storm Run
+
+The rescue launch, buoy, deck fittings and navigation lamps are original geometry built by Timelapse. The sky uses [Ocean View Lookout](https://polyhaven.com/a/ocean_view_lookout) from Poly Haven under [CC0](https://polyhaven.com/license). The game rotates the HDR panorama and adjusts the exposure and color for dusk.
+
 ## Aircraft
 
 [de Havilland Canada Dhc 3 "Otter" with floats](https://sketchfab.com/3d-models/de-havilland-canada-dhc-3-otter-with-floats-d894595eba534fbdb8ad1a331bc47f8f) by [helijah](https://sketchfab.com/helijah), licensed under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/). The model, its paint and interior textures in the models directory and their appearance in rendered images and clips are adapted from this work.

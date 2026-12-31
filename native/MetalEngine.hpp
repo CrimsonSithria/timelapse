@@ -19,7 +19,8 @@ class MetalEngine {
     id<MTLAccelerationStructure> acceleration = nil;
     Buf drops, sums, triangles, scratch;
     Tex surfaces[SURFACE_COUNT];
-    Tex field, phases, light, mistNoise, ages, env, hdr, foam[2], gas[2], velocity, flow, div, pressure[2];
+    Tex field, phases, light, mistNoise, ages, env, storm, hdr, foam[2], gas[2], velocity, flow, div,
+        pressure[2];
     Geometry mesh;
     static constexpr unsigned n = WATER_PARTICLES;
     unsigned pass = 0, foamPass = 0;

@@ -73,23 +73,23 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         initWithFormat:format
            renderBlock:^OSStatus(BOOL *, const AudioTimeStamp *, AVAudioFrameCount count,
                                  AudioBufferList *out) {
-               auto &s = *state;
-               for (unsigned j = 0; j < count; j++) {
-                   s.level += .0005f * (s.water.load() - s.level);
-                   s.rpm += .0007f * (s.engine.load() - s.rpm);
-                   s.seed = s.seed * 1664525u + 1013904223u;
-                   float n = (float(s.seed >> 8) / 8388608.f) - 1;
-                   s.wind += .07f * (n - s.wind);
-                   s.phase += .006f + .003f * s.rpm;
-                   if (s.phase > 2 * tl::pi)
-                       s.phase -= 2 * tl::pi;
-                   float value = .19f * s.wind * s.level +
-                                 .044f * s.rpm * (sinf(s.phase) + .41f * sinf(s.phase * 2.99f)) +
-                                 s.fire.load() * (.053f * s.wind + .19f * n * (n > .989f));
-                   for (UInt32 i = 0; i < out->mNumberBuffers; i++)
-                       ((float *)out->mBuffers[i].mData)[j] = value;
-               }
-               return noErr;
+             auto &s = *state;
+             for (unsigned j = 0; j < count; j++) {
+                 s.level += .0005f * (s.water.load() - s.level);
+                 s.rpm += .0007f * (s.engine.load() - s.rpm);
+                 s.seed = s.seed * 1664525u + 1013904223u;
+                 float n = (float(s.seed >> 8) / 8388608.f) - 1;
+                 s.wind += .07f * (n - s.wind);
+                 s.phase += .006f + .003f * s.rpm;
+                 if (s.phase > 2 * tl::pi)
+                     s.phase -= 2 * tl::pi;
+                 float value = .19f * s.wind * s.level +
+                               .044f * s.rpm * (sinf(s.phase) + .41f * sinf(s.phase * 2.99f)) +
+                               s.fire.load() * (.053f * s.wind + .19f * n * (n > .989f));
+                 for (UInt32 i = 0; i < out->mNumberBuffers; i++)
+                     ((float *)out->mBuffers[i].mData)[j] = value;
+             }
+             return noErr;
            }];
     [audio attachNode:source];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
@@ -141,6 +141,11 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         NSString *action = @"CLICK TO START";
         if (w.mission)
             description = @"Raise the cargo. Freeze it overhead. Guide the plane underneath.";
+        if (w.boat) {
+            name = @"STORM RUN";
+            label = @"COASTAL RESCUE";
+            description = @"Light the red buoy until it turns green. Then shine on the boat to guide it out.";
+        }
         if (w.phase == Phase::Impact) {
             name = @"IMPACT";
             description = @"Freeze each load above the flight path before moving the plane.";
@@ -151,12 +156,17 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
             description = @"R  Restart     E  Explore     M  Sound     I  Stats";
             action = @"CLICK TO RESUME";
         }
-        if (w.phase == Phase::Cleared) {
+        if (!w.boat && w.phase == Phase::Cleared) {
             name = w.mission == 2 ? @"BAY SECURED" : @"FLIGHT CLEAR";
             description = w.mission == 2
                               ? @"All three flights made it out."
                               : @"Next flight: lift the cargo with your beam, then release it high.";
             action = w.mission == 2 ? @"PLAY AGAIN" : @"NEXT MISSION";
+        }
+        if (w.boat && w.phase == Phase::Cleared) {
+            name = @"SAFE PASSAGE";
+            description = @"The rescue launch made it through the breakwater.";
+            action = @"PLAY AGAIN";
         }
         band(x, y + 175 * s, s);
         text(label, x + 44 * s, y + 173 * s, 13 * s, gold());
@@ -166,6 +176,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         text(action, x + 95 * s, y + 10 * s, 16 * s, ink(.04, .08, .11), YES, YES);
         text(w.sandbox ? @"E   Mission mode" : @"E   Free exploration", x + 222 * s, y + 12 * s, 13 * s,
              white);
+        text(w.boat ? @"B   Floatplane missions" : @"B   Storm Run", x + 438 * s, y + 12 * s, 13 * s, white);
     } else {
         auto &b = w.beam;
         int goal = w.goal();
@@ -173,14 +184,17 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         for (int i = 0; i < w.mission; i++)
             if (b.rate(w.cargo[i].p) > .32f && w.cargo[i].p.y >= 7.8f)
                 clear = true;
-        NSString *task = w.sandbox  ? @"Explore the harbor"
-                         : clear    ? @"Release to freeze"
-                         : goal < 0 ? @"Guide the plane"
-                                    : @"Lift the cargo";
+        NSString *task = w.sandbox       ? @"Explore the harbor"
+                         : w.signaling() ? @"Light the red buoy"
+                         : w.boat        ? @"Guide the boat"
+                         : clear         ? @"Release to freeze"
+                         : goal < 0      ? @"Guide the plane"
+                                         : @"Lift the cargo";
         band(x, height - 48 * s, s);
         text(w.sandbox ? @"FREE EXPLORATION"
+             : w.boat  ? @"STORM RUN"
                        : [NSString stringWithFormat:@"0%d / 03    %@", w.mission + 1,
-                                                    titles[w.mission].uppercaseString],
+                                                   titles[w.mission].uppercaseString],
              x + 44 * s, height - 50 * s, 13 * s, gold());
         text(task.uppercaseString, x, height - 92 * s, 33 * s, white, YES);
         if (!w.sandbox) {
@@ -194,7 +208,10 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
                     std::clamp(float(width * .5 + height * .98 * tx), float(62 * s), float(width - 62 * s));
                 float py = std::clamp(float(height * .5 + height * .98 * ty), float(75 * s),
                                       float(height - 100 * s));
-                text(goal < 0 ? @"PLANE" : @"LIFT", px, py + 11 * s, 12 * s, white, NO, YES);
+                text(w.boat     ? (w.signaling() ? @"BUOY" : @"BOAT")
+                     : goal < 0 ? @"PLANE"
+                                : @"LIFT",
+                     px, py + 11 * s, 12 * s, white, NO, YES);
                 auto path = [NSBezierPath
                     bezierPathWithOvalInRect:NSMakeRect(px - 6 * s, py - 6 * s, 12 * s, 12 * s)];
                 [gold() setStroke];
@@ -214,17 +231,20 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         ring.lineWidth = 1.45;
         [ring stroke];
         rect(NSMakeRect(width * .5 - 1, height * .5 - 1, 2, 2), white);
-        text(@"WASD  Move     HOLD CLICK  Shine     SHIFT  Focus     R  Restart     ESC  Pause", x, y * .58,
-             13 * s, white);
+        text(@"WASD  Move     HOLD CLICK  Shine     SHIFT  Focus     R  Restart     B  Scenario     ESC  "
+             @"Pause",
+             x, y * .58, 13 * s, white);
     }
     if (info || w.phase != Phase::Running) {
         NSString *stats = muted ? @"METAL RT   /   10M WATER   /   MUTE" : @"METAL RT   /   10M WATER";
         CGFloat right = width - x - 316 * s;
         text(stats, right, height - 54 * s, 11.4 * s, soft);
         if (info) {
-            text([NSString
-                     stringWithFormat:@"GPU  %.2f ms   /   %d FIRE CELLS", gpuMS, FIRE_X * FIRE_Y * FIRE_Z],
-                 right, height - 76 * s, 11.4 * s, gold());
+            NSString *detail = w.boat ? [NSString stringWithFormat:@"GPU  %.2f ms    /    BUOY %d%%", gpuMS,
+                                                                   int(w.charge * 100)]
+                                      : [NSString stringWithFormat:@"GPU  %.2f ms   /   %d FIRE CELLS", gpuMS,
+                                                                   FIRE_X * FIRE_Y * FIRE_Z];
+            text(detail, right, height - 76 * s, 11.4 * s, gold());
         }
     }
 }
@@ -255,7 +275,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     self.framebufferOnly = YES;
     self.paused = NO;
     self.enableSetNeedsDisplay = NO;
-    w.reset(0);
+    w.reset(stormRun);
     engine = std::make_unique<MetalEngine>(device, res());
     hud = [[Overlay alloc] initWithFrame:self.bounds];
     hud->world = &w;
@@ -345,6 +365,13 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
     engine->reset();
     [self start];
 }
+- (void)selectScenario {
+    [self releaseMouse];
+    w.reset(w.boat ? 0 : stormRun);
+    engine->reset();
+    dirty = true;
+    hud.needsDisplay = YES;
+}
 - (void)keyDown:(NSEvent *)e {
     if (e.isARepeat || e.modifierFlags & NSEventModifierFlagCommand)
         return;
@@ -356,13 +383,17 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
             [self start];
         return;
     }
+    if (k == 11) {
+        [self selectScenario];
+        return;
+    }
     if (k == 15) {
-        [self restart:w.mission];
+        [self restart:w.level()];
         return;
     }
     if (k == 14) {
         bool was = w.sandbox;
-        [self restart:w.mission];
+        [self restart:w.level()];
         w.sandbox = !was;
         return;
     }
@@ -402,9 +433,14 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         CGFloat s = std::clamp(std::min(size.width / 1200., size.height / 740.), .64, 1.8);
         auto point = [self convertPoint:e.locationInWindow fromView:nil];
         if (NSPointInRect(point,
+                          NSMakeRect(size.width * .052 + 418 * s, size.height * .09, 224 * s, 42 * s))) {
+            [self selectScenario];
+            return;
+        }
+        if (NSPointInRect(point,
                           NSMakeRect(size.width * .052 + 212 * s, size.height * .09, 196 * s, 42 * s))) {
             bool was = w.sandbox;
-            [self restart:w.mission];
+            [self restart:w.level()];
             w.sandbox = !was;
         } else
             [self start];
@@ -462,9 +498,9 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
         if (w.phase != Phase::Running)
             [self releaseMouse];
         bool on = w.beam.lit && !hud->muted;
-        levels->engine = on ? w.beam.rate(w.plane) : 0.f;
+        levels->engine = on && !w.signaling() ? w.beam.rate(w.boat ? w.wheelhouse() : w.plane) : 0.f;
         levels->water = on ? .72f : 0.f;
-        levels->fire = on ? w.beam.rate(fireBase + V{0, 1.7f, 0}) : 0.f;
+        levels->fire = on && !w.boat ? w.beam.rate(fireBase + V{0, 1.7f, 0}) : 0.f;
     } else
         accumulator = 0;
     if (dirty)
@@ -511,7 +547,7 @@ AVAudioEngine *sound(std::shared_ptr<AudioState> state) {
                                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                       backing:NSBackingStoreBuffered
                                         defer:NO];
-    self.window.title = @"Timelapse — Breakwater";
+    self.window.title = @"Timelapse";
     self.window.contentMinSize = NSMakeSize(780, 500);
     self.window.acceptsMouseMovedEvents = YES;
     self.window.delegate = self;

@@ -74,6 +74,20 @@ static void gameChecks() {
     auto frozen = w.debris[0].p;
     w.step({});
     check(simd_length(w.debris[0].p - frozen) == 0, "Debris moved in darkness");
+    w.reset(stormRun);
+    w.run();
+    w.beam.aim(w.wheelhouse());
+    for (int i = 0; i < 60; ++i)
+        w.step({0, 0, true, true});
+    check(w.flight == 0 && w.charge == 0, "Launch left before channel opened");
+    for (int i = 0; i < 1320 && w.phase == Phase::Running; ++i) {
+        w.beam.aim(w.target());
+        w.step({0, 0, true, true});
+    }
+    check(w.phase == Phase::Cleared && w.charge == 1, "Storm Run failed");
+    w.run();
+    check(w.boat && !w.charge && !w.flight, "Storm Run reset failed");
+    puts("CPU PASS: buoy interlock, launch clearance and replay");
     puts("CPU PASS: three rescues, collision, retry, sand, rigid body and freeze");
 }
 // Sample the actual solver before and after a light sweep. The fourth
@@ -123,9 +137,55 @@ static void checkImpact(MetalEngine &renderer, Tex target, NSString *dir) {
         }
     save(target, [dir stringByAppendingPathComponent:@"impact.png"]);
 }
+static void checkLaunch(MetalEngine &renderer, Tex target, NSString *dir) {
+    World w;
+    w.reset(stormRun);
+    w.run();
+    renderer.reset();
+    for (unsigned i = 0; i < STILL_SAMPLES; ++i)
+        @autoreleasepool {
+            renderer.render(w, 0, target, nil, i);
+        }
+    save(target, [dir stringByAppendingPathComponent:@"storm.png"]);
+    auto before = renderer.sampleDrops();
+    w.beam.aim(beacon);
+    for (int i = 0; i < 36; ++i)
+        @autoreleasepool {
+            for (int j = 0; j < 4; ++j)
+                w.step({0, 0, true, false});
+            renderer.render(w, 4, target);
+        }
+    check(!w.signaling() && w.flight == 0, "Buoy did not open the route");
+    auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 21; ++i)
+        @autoreleasepool {
+            w.beam.aim(w.wheelhouse() + V{-1.35f, .52f, 0});
+            for (int j = 0; j < 4; ++j)
+                w.step({0, 0, true, false});
+            renderer.render(w, 4, target);
+        }
+    printf("Storm Run, 21 frames x 4 ticks, wall %.2f ms/frame\n",
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count() * 1000 / 21);
+    auto after = renderer.sampleDrops();
+    unsigned spray = 0;
+    for (size_t i = 0; i < after.size(); i += 2) {
+        check(std::isfinite(simd_length(after[i])), "Invalid droplet in Storm Run");
+        spray += after[i].w >= 2 && before[i].w < 2;
+    }
+    printf("Launch: %u new hull impacts in %zu samples, %.3f s underway\n", spray, after.size() / 2,
+           w.flight);
+    check(w.flight > .2f && spray > 10, "No spray off the moving launch");
+    w.step({});
+    w.beam.aim(w.wheelhouse());
+    renderer.render(w, 0, target);
+    save(target, [dir stringByAppendingPathComponent:@"launch.png"]);
+    check(renderer.gridMatchesRebuild(), "Storm Run grid mismatch");
+    renderer.reset();
+}
 void verify(MetalEngine &renderer, NSString *dir, bool stress) {
     gameChecks();
     auto target = renderer.offscreen(FRAME_WIDTH, FRAME_HEIGHT);
+    checkLaunch(renderer, target, dir);
     World w;
     w.reset(0);
     w.run();
